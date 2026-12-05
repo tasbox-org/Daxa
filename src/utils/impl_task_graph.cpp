@@ -161,6 +161,18 @@ namespace daxa
         }
     }
 
+    auto to_string(TaskAttachmentType attachment_type) -> std::string_view
+    {
+        switch (attachment_type)
+        {
+        case TaskAttachmentType::BUFFER: return "Buffer";
+        case TaskAttachmentType::BLAS: return "Blas";
+        case TaskAttachmentType::TLAS: return "Tlas";
+        case TaskAttachmentType::IMAGE: return "Image";
+        default: return "UNKNOWN";
+        }
+    }
+
     auto to_string(TaskGPUResourceView const & id) -> std::string
     {
         return std::format("tg idx: {}, index: {}", id.task_graph_index, id.index);
@@ -240,48 +252,109 @@ namespace daxa
         }
     }
 
-    template <typename TaskResourceIdT>
-    auto validate_and_translate_view(ImplTaskGraph & impl, TaskResourceIdT id) -> TaskResourceIdT
+    void validate_and_translate_view(ImplTaskGraph & impl, TaskAttachmentInfo & attachment, std::string_view task_name, u32 attach_i)
     {
-        DAXA_DBG_ASSERT_TRUE_M(!id.is_empty(), "Detected empty task resource id. All ids must either be filled with a valid id or null.");
-
-        if (id.is_null())
+        TaskGPUResourceView view = {};
+        std::string_view register_function = {};
+        switch (attachment.type)
         {
-            return id;
+        case TaskAttachmentType::BUFFER:
+            view = {attachment.value.buffer.view.task_graph_index, attachment.value.buffer.view.double_buffer_index, attachment.value.buffer.view.index};
+            attachment.value.buffer.translated_view = attachment.value.buffer.view;
+            register_function = "register_buffer";
+            break;
+        case TaskAttachmentType::BLAS:
+            view = {attachment.value.blas.view.task_graph_index, attachment.value.blas.view.double_buffer_index, attachment.value.blas.view.index};
+            attachment.value.blas.translated_view = attachment.value.blas.view;
+            register_function = "register_blas";
+            break;
+        case TaskAttachmentType::TLAS:
+            view = {attachment.value.tlas.view.task_graph_index, attachment.value.tlas.view.double_buffer_index, attachment.value.tlas.view.index};
+            attachment.value.tlas.translated_view = attachment.value.tlas.view;
+            register_function = "register_tlas";
+            break;
+        case TaskAttachmentType::IMAGE:
+            view = {attachment.value.image.view.task_graph_index, attachment.value.image.view.double_buffer_index, attachment.value.image.view.index};
+            attachment.value.image.translated_view = attachment.value.image.view;
+            register_function = "register_image";
+            break;
+        default:
+            DAXA_DBG_ASSERT_TRUE_M(
+                false,
+                std::format("ERROR: Attachment (index: {}) of task \"{}\" in task graph \"{}\" has an undefined attachment type! "
+                            "This is an impossible case and indicates uninitialized data or memory corruption.",
+                            attach_i, task_name, impl.info.name));
+            return;
+        }
+        std::string_view const type_name = to_string(attachment.type);
+        std::string_view const attach_name = attachment.value.common.name != nullptr ? attachment.value.common.name : "";
+
+        DAXA_DBG_ASSERT_TRUE_M(
+            !view.is_empty(),
+            std::format("ERROR: The view of {} attachment \"{}\" (index: {}) of task \"{}\" in task graph \"{}\" is empty (default initialized)! "
+                        "Every attachment view must either be a valid {} view or explicitly null (e.g. daxa::NullTaskBuffer, daxa::NullTaskImage).",
+                        type_name, attach_name, attach_i, task_name, impl.info.name, type_name));
+
+        if (view.is_null())
+        {
+            return;
         }
 
-        if (id.is_external())
+        if (view.is_external())
         {
             DAXA_DBG_ASSERT_TRUE_M(
-                impl.external_idx_to_resource_table.contains(id.index),
-                std::format("Detected invalid access of external resource id ({}) in task graph \"{}\"; "
-                            "please make sure to declare external resource use to each task graph that uses this buffer with the function register_buffer!",
-                            static_cast<u32>(id.index), impl.info.name));
-            TaskResourceIdT translated_id = id;
-            translated_id.task_graph_index = impl.unique_index;
-            translated_id.index = impl.external_idx_to_resource_table.at(id.index).second;
-            return translated_id;
+                impl.external_idx_to_resource_table.contains(view.index),
+                std::format("ERROR: The view of {} attachment \"{}\" (index: {}) of task \"{}\" refers to an external {} (external index: {}) that is not registered in task graph \"{}\"! "
+                            "Every external {} must be declared to each task graph that uses it by calling {} on that task graph before recording tasks that use it.",
+                            type_name, attach_name, attach_i, task_name, type_name, static_cast<u32>(view.index), impl.info.name, type_name, register_function));
+            view.task_graph_index = impl.unique_index;
+            view.index = impl.external_idx_to_resource_table.at(view.index).second;
         }
-
-        DAXA_DBG_ASSERT_TRUE_M(
-            id.task_graph_index == impl.unique_index,
-            std::format("Detected invalid access of transient resource id ({}) in task graph \"{}\"; "
-                        "please make sure that you only use transient resources within the list they are created in!",
-                        static_cast<u32>(id.index), impl.info.name));
-
-        DAXA_DBG_ASSERT_TRUE_M(
-            id.double_buffer_index == 0 || impl.resources[id.index].double_buffer_pair_resource.first != nullptr,
-            std::format("Detected invalid double buffer indexing of resource id ({}) in task graph \"{}\"; "
-                        "The given resource is NOT double buffered, yet the view is set to use the previous double buffer value of the resource!",
-                        static_cast<u32>(id.index), impl.info.name));
-
-        if (id.double_buffer_index == 1)
+        else
         {
-            id.index = impl.resources[id.index].double_buffer_pair_resource.second;
-            id.double_buffer_index = 0;
+            DAXA_DBG_ASSERT_TRUE_M(
+                view.task_graph_index == impl.unique_index,
+                std::format("ERROR: The view of {} attachment \"{}\" (index: {}) of task \"{}\" refers to a transient {} (transient index: {}) that belongs to a different task graph (graph index: {}) than task graph \"{}\" (graph index: {})! "
+                            "Transient resources can only be used within the task graph they are created in.",
+                            type_name, attach_name, attach_i, task_name, type_name, static_cast<u32>(view.index), static_cast<u32>(view.task_graph_index), impl.info.name, impl.unique_index));
+
+            DAXA_DBG_ASSERT_TRUE_M(
+                view.double_buffer_index == 0 || impl.resources[view.index].double_buffer_pair_resource.first != nullptr,
+                std::format("ERROR: The view of {} attachment \"{}\" (index: {}) of task \"{}\" in task graph \"{}\" selects the previous double buffer of transient {} \"{}\" (transient index: {}), but that resource is NOT double buffered! "
+                            "Only call previous() on views of resources created with double buffering enabled.",
+                            type_name, attach_name, attach_i, task_name, impl.info.name, type_name, impl.resources[view.index].name, static_cast<u32>(view.index)));
+
+            if (view.double_buffer_index == 1)
+            {
+                view.index = impl.resources[view.index].double_buffer_pair_resource.second;
+                view.double_buffer_index = 0;
+            }
         }
 
-        return id;
+        switch (attachment.type)
+        {
+        case TaskAttachmentType::BUFFER:
+            attachment.value.buffer.translated_view.task_graph_index = view.task_graph_index;
+            attachment.value.buffer.translated_view.double_buffer_index = view.double_buffer_index;
+            attachment.value.buffer.translated_view.index = view.index;
+            break;
+        case TaskAttachmentType::BLAS:
+            attachment.value.blas.translated_view.task_graph_index = view.task_graph_index;
+            attachment.value.blas.translated_view.double_buffer_index = view.double_buffer_index;
+            attachment.value.blas.translated_view.index = view.index;
+            break;
+        case TaskAttachmentType::TLAS:
+            attachment.value.tlas.translated_view.task_graph_index = view.task_graph_index;
+            attachment.value.tlas.translated_view.double_buffer_index = view.double_buffer_index;
+            attachment.value.tlas.translated_view.index = view.index;
+            break;
+        case TaskAttachmentType::IMAGE:
+            attachment.value.image.translated_view.task_graph_index = view.task_graph_index;
+            attachment.value.image.translated_view.double_buffer_index = view.double_buffer_index;
+            attachment.value.image.translated_view.index = view.index;
+            break;
+        default: break;
+        }
     }
 
     auto to_access_type(TaskAccessType taccess) -> AccessTypeFlags
@@ -296,6 +369,8 @@ namespace daxa
         case TaskAccessType::READ_WRITE: ret = AccessTypeFlagBits::READ_WRITE; break;
         case TaskAccessType::WRITE_CONCURRENT: ret = AccessTypeFlagBits::WRITE; break;
         case TaskAccessType::READ_WRITE_CONCURRENT: ret = AccessTypeFlagBits::READ_WRITE; break;
+        case TaskAccessType::SAMPLE_WRITE: ret = AccessTypeFlagBits::READ_WRITE; break;
+        case TaskAccessType::SAMPLE_WRITE_CONCURRENT: ret = AccessTypeFlagBits::READ_WRITE; break;
         default: DAXA_DBG_ASSERT_TRUE_M(false, "INVALID ACCESS TYPE"); break;
         }
         return ret;
@@ -308,43 +383,30 @@ namespace daxa
 
     auto is_task_stage_shader_access(TaskStages stage) -> bool
     {
-        bool used_in_shader = false;
-        switch (stage)
+        // Stages are bit masks and can be combined (e.g. COMPUTE_SHADER | FRAGMENT_SHADER),
+        // so test for any shader stage bit instead of matching exact enum values.
+        if (stage == TaskStages::ANY_COMMAND)
         {
-        case TaskStages::NONE: used_in_shader = false; break;
-        case TaskStages::VERTEX_SHADER: used_in_shader = true; break;
-        case TaskStages::TESSELLATION_CONTROL_SHADER: used_in_shader = true; break;
-        case TaskStages::TESSELLATION_EVALUATION_SHADER: used_in_shader = true; break;
-        case TaskStages::GEOMETRY_SHADER: used_in_shader = true; break;
-        case TaskStages::FRAGMENT_SHADER: used_in_shader = true; break;
-        case TaskStages::COMPUTE_SHADER: used_in_shader = true; break;
-        case TaskStages::RAY_TRACING_SHADER: used_in_shader = true; break;
-        case TaskStages::TASK_SHADER: used_in_shader = true; break;
-        case TaskStages::MESH_SHADER: used_in_shader = true; break;
-        case TaskStages::PRE_RASTERIZATION_SHADERS: used_in_shader = true; break;
-        case TaskStages::RASTER_SHADER: used_in_shader = true; break;
-        case TaskStages::SHADER: used_in_shader = true; break;
-        case TaskStages::COLOR_ATTACHMENT: used_in_shader = false; break;
-        case TaskStages::DEPTH_STENCIL_ATTACHMENT: used_in_shader = false; break;
-        case TaskStages::RESOLVE: used_in_shader = false; break;
-        case TaskStages::INDIRECT_COMMAND_READ: used_in_shader = false; break;
-        case TaskStages::INDEX_INPUT: used_in_shader = false; break;
-        case TaskStages::TRANSFER: used_in_shader = false; break;
-        case TaskStages::HOST: used_in_shader = false; break;
-        case TaskStages::AS_BUILD: used_in_shader = false; break;
-        case TaskStages::ANY_COMMAND: used_in_shader = true; break;
+            return true;
         }
-        return used_in_shader;
+        u64 const shader_stage_bits =
+            static_cast<u64>(TaskStages::SHADER) |
+            static_cast<u64>(TaskStages::PRE_RASTERIZATION_SHADERS) |
+            static_cast<u64>(TaskStages::RASTER_SHADER);
+        u64 const stage_bits = static_cast<u64>(stage) & ~static_cast<u64>(TaskStages::JOKER);
+        return (stage_bits & shader_stage_bits) != 0;
     }
 
     auto access_to_image_usage(TaskAccess const & taccess) -> ImageUsageFlags
     {
-        bool const used_as_read = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::READ)) == static_cast<u32>(TaskAccessType::READ);
-        bool const used_as_write = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::WRITE)) == static_cast<u32>(TaskAccessType::WRITE);
-        bool const used_as_sampled = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::SAMPLE)) == static_cast<u32>(TaskAccessType::SAMPLE);
+        // The READ and SAMPLE access constants include the concurrent bit, so test the individual bits.
+        // Sampled reads also set the read bit, they must not request storage usage.
+        bool const used_as_read = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::READ_BIT)) != 0;
+        bool const used_as_write = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::WRITE_BIT)) != 0;
+        bool const used_as_sampled = (static_cast<u32>(taccess.type) & static_cast<u32>(TaskAccessType::SAMPLE_BIT)) != 0;
         bool const used_in_shader = is_task_stage_shader_access(taccess.stage);
         bool const used_as_sampled_image = used_in_shader && used_as_sampled;
-        bool const used_as_storage_image = used_in_shader && (used_as_read || used_as_write);
+        bool const used_as_storage_image = used_in_shader && ((used_as_read && !used_as_sampled) || used_as_write);
         bool const used_as_color_attachment = taccess.stage == TaskStages::COLOR_ATTACHMENT || taccess.stage == TaskStages::RESOLVE;
         bool const used_as_ds_attachment = taccess.stage == TaskStages::DEPTH_STENCIL_ATTACHMENT;
         bool const used_as_transfer = taccess.stage == TaskStages::TRANSFER;
@@ -453,7 +515,11 @@ namespace daxa
             }
             return false; });
         DAXA_DBG_ASSERT_TRUE_M(iter != attachment_infos.end(), "Detected invalid task buffer view as index for attachment!");
-
+        if (iter == attachment_infos.end())
+        {
+            static TaskBufferAttachmentInfo const EMPTY_ATTACHMENT = {};
+            return EMPTY_ATTACHMENT;
+        }
         return iter->value.buffer;
     }
 
@@ -472,7 +538,11 @@ namespace daxa
             }
             return false; });
         DAXA_DBG_ASSERT_TRUE_M(iter != attachment_infos.end(), "Detected invalid task blas view as index for attachment!");
-
+        if (iter == attachment_infos.end())
+        {
+            static TaskBlasAttachmentInfo const EMPTY_ATTACHMENT = {};
+            return EMPTY_ATTACHMENT;
+        }
         return iter->value.blas;
     }
 
@@ -491,7 +561,11 @@ namespace daxa
             }
             return false; });
         DAXA_DBG_ASSERT_TRUE_M(iter != attachment_infos.end(), "Detected invalid task tlas view as index for attachment!");
-
+        if (iter == attachment_infos.end())
+        {
+            static TaskTlasAttachmentInfo const EMPTY_ATTACHMENT = {};
+            return EMPTY_ATTACHMENT;
+        }
         return iter->value.tlas;
     }
 
@@ -510,6 +584,11 @@ namespace daxa
             }
             return false; });
         DAXA_DBG_ASSERT_TRUE_M(iter != attachment_infos.end(), "Detected invalid task image view as index for attachment!");
+        if (iter == attachment_infos.end())
+        {
+            static TaskImageAttachmentInfo const EMPTY_ATTACHMENT = {};
+            return EMPTY_ATTACHMENT;
+        }
         return iter->value.image;
     }
 
@@ -578,7 +657,7 @@ namespace daxa
     auto ExternalTaskBuffer::view() const -> TaskBufferView
     {
         auto & impl = *r_cast<ImplExternalResource *>(this->object);
-        return TaskBufferView{.task_graph_index = std::numeric_limits<u32>::max(), .index = impl.unique_index};
+        return TaskBufferView{.task_graph_index = INVALID_TASK_GRAPH_INDEX, .index = impl.unique_index};
     }
 
     ExternalTaskBuffer::operator TaskBufferView() const
@@ -642,7 +721,7 @@ namespace daxa
     auto ExternalTaskBlas::view() const -> TaskBlasView
     {
         auto & impl = *r_cast<ImplExternalResource *>(this->object);
-        return TaskBlasView{.task_graph_index = std::numeric_limits<u32>::max(), .index = impl.unique_index};
+        return TaskBlasView{.task_graph_index = INVALID_TASK_GRAPH_INDEX, .index = impl.unique_index};
     }
 
     ExternalTaskBlas::operator TaskBlasView() const
@@ -706,7 +785,7 @@ namespace daxa
     auto ExternalTaskTlas::view() const -> TaskTlasView
     {
         auto & impl = *r_cast<ImplExternalResource *>(this->object);
-        return TaskTlasView{.task_graph_index = std::numeric_limits<u32>::max(), .index = impl.unique_index};
+        return TaskTlasView{.task_graph_index = INVALID_TASK_GRAPH_INDEX, .index = impl.unique_index};
     }
 
     ExternalTaskTlas::operator TaskTlasView() const
@@ -775,7 +854,7 @@ namespace daxa
     auto ExternalTaskImage::view() const -> TaskImageView
     {
         auto & impl = *r_cast<ImplExternalResource *>(this->object);
-        return TaskImageView{.task_graph_index = std::numeric_limits<u32>::max(), .index = impl.unique_index};
+        return TaskImageView{.task_graph_index = INVALID_TASK_GRAPH_INDEX, .index = impl.unique_index};
     }
 
     auto ExternalTaskImage::info() const -> ExternalTaskImageInfo
@@ -832,7 +911,6 @@ namespace daxa
     TaskGraph::TaskGraph(TaskGraphInfo const & info)
     {
         this->object = new ImplTaskGraph(info);
-        auto & impl = *r_cast<ImplTaskGraph *>(this->object);
     }
     TaskGraph::~TaskGraph() = default;
 
@@ -871,7 +949,7 @@ namespace daxa
         auto & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
         register_external_buffer_helper(impl, TaskResourceKind::BUFFER, buffer.get());
 
-        return {static_cast<u32>(impl.resources.size() - 1u), impl.unique_index};
+        return TaskBufferView{.task_graph_index = impl.unique_index, .index = static_cast<u32>(impl.resources.size() - 1u)};
     }
 
     auto TaskGraph::register_blas(ExternalTaskBlas const & blas) -> TaskBlasView
@@ -879,7 +957,7 @@ namespace daxa
         auto & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
         register_external_buffer_helper(impl, TaskResourceKind::BLAS, blas.get());
 
-        return {static_cast<u32>(impl.resources.size() - 1u), impl.unique_index};
+        return TaskBlasView{.task_graph_index = impl.unique_index, .index = static_cast<u32>(impl.resources.size() - 1u)};
     }
 
     auto TaskGraph::register_tlas(ExternalTaskTlas const & tlas) -> TaskTlasView
@@ -887,7 +965,7 @@ namespace daxa
         auto & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
         register_external_buffer_helper(impl, TaskResourceKind::TLAS, tlas.get());
 
-        return {static_cast<u32>(impl.resources.size() - 1u), impl.unique_index};
+        return TaskTlasView{.task_graph_index = impl.unique_index, .index = static_cast<u32>(impl.resources.size() - 1u)};
     }
 
     auto TaskGraph::register_image(ExternalTaskImage const & timg) -> TaskImageView
@@ -978,7 +1056,7 @@ namespace daxa
 
             impl.resources[index].double_buffer_pair_resource = { &impl.resources.back(), back_buffer_resource_index };
             impl.resources[index].double_buffer_index = 0u;
-            impl.resources[back_buffer_resource_index].double_buffer_pair_resource = { (&impl.resources.back()) - 1u, index };
+            impl.resources[back_buffer_resource_index].double_buffer_pair_resource = { &impl.resources[index], index };
             impl.resources[back_buffer_resource_index].double_buffer_index = 1u;
         }
 
@@ -1033,7 +1111,7 @@ namespace daxa
 
             impl.resources[index].double_buffer_pair_resource = { &impl.resources.back(), back_buffer_resource_index };
             impl.resources[index].double_buffer_index = 0u;
-            impl.resources[back_buffer_resource_index].double_buffer_pair_resource = { (&impl.resources.back()) - 1u, index };
+            impl.resources[back_buffer_resource_index].double_buffer_pair_resource = { &impl.resources[index], index };
             impl.resources[back_buffer_resource_index].double_buffer_index = 1u;
         }
 
@@ -1053,7 +1131,7 @@ namespace daxa
 
     auto validate_resource_view_is_owned_by_graph(ImplTaskGraph & impl, auto transient)
     {
-        bool is_external = !transient.is_external() && impl.resources[transient.index].external != nullptr;
+        [[maybe_unused]] bool const is_external = !transient.is_external() && impl.resources[transient.index].external != nullptr;
         DAXA_DBG_ASSERT_TRUE_M(!is_external, "ERROR: TaskGraph can only return task image infos for non external resources!");
         DAXA_DBG_ASSERT_TRUE_M(transient.task_graph_index == impl.unique_index, "ERROR: Given resource view was created by different TaskGraph!");
         DAXA_DBG_ASSERT_TRUE_M(transient.index < impl.resources.size(), "ERROR: Given resource view is invalid!");
@@ -1105,7 +1183,9 @@ namespace daxa
     {
         ImplTaskGraph & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
 
-        auto const view = validate_and_translate_view(impl, info.buffer);
+        TaskAttachmentInfo attachment = TaskBufferAttachmentInfo{.name = "clear buffer", .view = info.buffer};
+        validate_and_translate_view(impl, attachment, info.name.empty() ? "clear buffer" : info.name, 0);
+        auto const view = attachment.value.buffer.translated_view;
 
         auto name = info.name.size() > 0 ? std::string(info.name) : std::string("clear buffer: ") + std::string(impl.resources[view.index].name);
 
@@ -1114,7 +1194,8 @@ namespace daxa
                                                                                          {
                 auto actual_size = ti.info(TaskBufferAttachmentIndex{0}).value().size;
                 DAXA_DBG_ASSERT_TRUE_M(cinfo.offset < actual_size, "clear buffer offset must be smaller then actual buffer size");
-                auto size = std::min(actual_size, cinfo.size) - cinfo.offset;
+                // size counts from offset, clamped to the end of the buffer.
+                auto size = std::min(actual_size - std::min(cinfo.offset, actual_size), cinfo.size);
                 ti.recorder.clear_buffer(BufferClearInfo{
                     .buffer = ti.get(TaskBufferAttachmentIndex{0}).id,
                     .offset = cinfo.offset,
@@ -1127,7 +1208,9 @@ namespace daxa
     {
         ImplTaskGraph & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
 
-        auto const view = validate_and_translate_view(impl, info.view);
+        TaskAttachmentInfo attachment = TaskImageAttachmentInfo{.name = "clear image", .view = info.view};
+        validate_and_translate_view(impl, attachment, info.name.empty() ? "clear image" : info.name, 0);
+        auto const view = attachment.value.image.translated_view;
 
         auto name = info.name.size() > 0 ? std::string(info.name) : std::string("clear image: ") + std::string(impl.resources[view.index].name);
 
@@ -1150,8 +1233,12 @@ namespace daxa
     void TaskGraph::copy_buffer_to_buffer(TaskBufferCopyInfo const & info)
     {
         ImplTaskGraph & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
-        auto src = validate_and_translate_view(impl, info.src_buffer);
-        auto dst = validate_and_translate_view(impl, info.dst_buffer);
+        TaskAttachmentInfo src_attachment = TaskBufferAttachmentInfo{.name = "copy src", .view = info.src_buffer};
+        TaskAttachmentInfo dst_attachment = TaskBufferAttachmentInfo{.name = "copy dst", .view = info.dst_buffer};
+        validate_and_translate_view(impl, src_attachment, info.name.empty() ? "copy buffer to buffer" : info.name, 0);
+        validate_and_translate_view(impl, dst_attachment, info.name.empty() ? "copy buffer to buffer" : info.name, 1);
+        auto src = src_attachment.value.buffer.translated_view;
+        auto dst = dst_attachment.value.buffer.translated_view;
 
         auto src_i = TaskBufferAttachmentIndex{0};
         auto dst_i = TaskBufferAttachmentIndex{1};
@@ -1169,7 +1256,7 @@ namespace daxa
                         DAXA_DBG_ASSERT_TRUE_M(ti.info(src_i).value().size == ti.info(dst_i).value().size, "given src and dst must have the same size");
                         ti.recorder.copy_buffer_to_buffer(BufferCopyInfo{
                             .src_buffer = ti.get(src_i).id,
-                            .dst_buffer = ti.get(src_i).id,
+                            .dst_buffer = ti.get(dst_i).id,
                             .size = ti.info(src_i).value().size,
                         });
                     }));
@@ -1178,8 +1265,12 @@ namespace daxa
     void TaskGraph::copy_image_to_image(TaskImageCopyInfo const & info)
     {
         ImplTaskGraph & impl = *reinterpret_cast<ImplTaskGraph *>(this->object);
-        auto src = validate_and_translate_view(impl, info.src_image);
-        auto dst = validate_and_translate_view(impl, info.dst_image);
+        TaskAttachmentInfo src_attachment = TaskImageAttachmentInfo{.name = "copy src", .view = info.src_image};
+        TaskAttachmentInfo dst_attachment = TaskImageAttachmentInfo{.name = "copy dst", .view = info.dst_image};
+        validate_and_translate_view(impl, src_attachment, info.name.empty() ? "copy image to image" : info.name, 0);
+        validate_and_translate_view(impl, dst_attachment, info.name.empty() ? "copy image to image" : info.name, 1);
+        auto src = src_attachment.value.image.translated_view;
+        auto dst = dst_attachment.value.image.translated_view;
 
         auto src_i = TaskImageAttachmentIndex{0};
         auto dst_i = TaskImageAttachmentIndex{1};
@@ -1220,7 +1311,9 @@ namespace daxa
 
         DAXA_DBG_ASSERT_TRUE_M(impl.compiled, "ERROR: Persistent resource clear requests can ONLY be done outside of graph recording. Hint: all persistent resources are automatically cleared before the first execution.");
 
-        u32 const resource_index = validate_and_translate_view(impl, task_buffer).index;
+        TaskAttachmentInfo attachment = TaskBufferAttachmentInfo{.name = "persistent buffer clear request", .view = task_buffer};
+        validate_and_translate_view(impl, attachment, "request_persistent_buffer_clear", 0);
+        u32 const resource_index = attachment.value.buffer.translated_view.index;
         ImplTaskResource & resource = impl.resources[resource_index];
 
         if (resource.clear_request_index == ~0u)
@@ -1241,7 +1334,9 @@ namespace daxa
 
         DAXA_DBG_ASSERT_TRUE_M(impl.compiled, "ERROR: Persistent resource clear requests can ONLY be done outside of graph recording. Hint: all persistent resources are automatically cleared before the first execution.");
 
-        u32 const resource_index = validate_and_translate_view(impl, task_image).index;
+        TaskAttachmentInfo attachment = TaskImageAttachmentInfo{.name = "persistent image clear request", .view = task_image};
+        validate_and_translate_view(impl, attachment, "request_persistent_image_clear", 0);
+        u32 const resource_index = attachment.value.image.translated_view.index;
         ImplTaskResource & resource = impl.resources[resource_index];
 
         if (resource.clear_request_index == ~0u)
@@ -1459,7 +1554,10 @@ namespace daxa
             }
             break;
             case TaskAttachmentType::BLAS:
-                DAXA_DBG_ASSERT_TRUE_M(false, "IMPOSSIBLE CASE! THIS STRONGLY INDICATES A DATA CORRUPTION OR UNINITIALIZED DATA!");
+                if (attachment_info.value.blas.shader_access_type != TaskBufferShaderAccessType::NONE)
+                {
+                    DAXA_DBG_ASSERT_TRUE_M(false, "IMPOSSIBLE CASE! THIS STRONGLY INDICATES A DATA CORRUPTION OR UNINITIALIZED DATA!");
+                }
                 break;
             case TaskAttachmentType::IMAGE:
             {
@@ -1500,7 +1598,7 @@ namespace daxa
         }
     }
 
-    auto patch_attachment_id(ImplTaskGraph & impl, ImplTask & task, u32 attach_i, ImplTaskResource & resource)
+    auto patch_attachment_id([[maybe_unused]] ImplTaskGraph & impl, ImplTask & task, u32 attach_i, ImplTaskResource & resource)
     {
         if (task.attachment_resources[attach_i].first == nullptr)
         {
@@ -1556,7 +1654,7 @@ namespace daxa
             {
                 ImageViewId & view = task.attachment_image_views[attach_i][mip];
 
-                if (!view.is_empty())
+                if (!view.is_empty() && impl.info.device.is_id_valid(view))
                 {
                     ImageId parent_image = impl.info.device.image_view_info(view).value().image;
                     ImageViewId default_view = parent_image.default_view();
@@ -1696,8 +1794,12 @@ namespace daxa
         return task_memory;
     }
 
-    void validate_attachment_stages(ImplTask & task, TaskStages stage, u32 attach_i, std::string_view attach_name)
+    void validate_attachment_stages(ImplTask & task, TaskAttachmentInfo const & attachment, u32 attach_i)
     {
+        TaskStages const stage = attachment.value.common.task_access.stage;
+        std::string_view const attach_name = attachment.value.common.name != nullptr ? attachment.value.common.name : "";
+        std::string_view const attach_type_name = to_string(attachment.type);
+
         // Validate stages based on task type:
         PipelineStageFlags allowed_pipeline_stages = static_cast<PipelineStageFlags>(~0ull);
         switch (task.task_type)
@@ -1753,9 +1855,9 @@ namespace daxa
         DAXA_DBG_ASSERT_TRUE_M(
             present_disallowed_stages == PipelineStageFlagBits::NONE,
             std::format(
-                "ERROR: The stage (\"{}\") of attachment \"{}\" (index: {}) of task \"{}\" is not allowed for the tasks type \"{}\"! "
+                "ERROR: The stage (\"{}\") of {} attachment \"{}\" (index: {}) of task \"{}\" is not allowed for the tasks type \"{}\"! "
                 "The task type \"{}\" allows for the stages \"{}\".",
-                to_string(present_disallowed_stages), attach_name, attach_i, task.name, to_string(task.task_type),
+                to_string(present_disallowed_stages), attach_type_name, attach_name, attach_i, task.name, to_string(task.task_type),
                 to_string(task.task_type), to_string(allowed_pipeline_stages))
                 .c_str());
 
@@ -1787,14 +1889,16 @@ namespace daxa
             allowed_pipeline_stages = std::bit_cast<PipelineStageFlags>(allowed_stages);
             break;
         }
+        case QueueType::MAX_ENUM:
+            break;
         }
         present_disallowed_stages = std::bit_cast<PipelineStageFlags>(stage) & ~allowed_pipeline_stages;
         DAXA_DBG_ASSERT_TRUE_M(
             present_disallowed_stages == PipelineStageFlagBits::NONE,
             std::format(
-                "ERROR: The stage (\"{}\") of attachment \"{}\" (index: {}) in task \"{}\" is not allowed in the tasks queue \"{}\"! "
+                "ERROR: The stage (\"{}\") of {} attachment \"{}\" (index: {}) in task \"{}\" is not allowed in the tasks queue \"{}\"! "
                 "Queue type \"{}\" allows the following stages: \"{}\".",
-                to_string(present_disallowed_stages), attach_name, attach_i, task.name, to_string(task.queue),
+                to_string(present_disallowed_stages), attach_type_name, attach_name, attach_i, task.name, to_string(task.queue),
                 to_string(task.queue.type), to_string(allowed_pipeline_stages))
                 .c_str());
     }
@@ -1828,8 +1932,9 @@ namespace daxa
             u32 & occurances = std::get<2>(impl.name_to_task_table[name]);
             occurances += 1; // Increment collision counter
 
-            DAXA_DBG_ASSERT_TRUE_M(occurances < ((1 << DUP_NUMBER_CHARS) - 1), "IMPOSSIBLE CASE, Bump Buffer Size!");
-            name_buffer_used_size = name_buffer_used_size + std::format_to_n(name_buffer.data() + name_buffer_used_size, (DUP_TEXT_CHARS + DUP_NUMBER_CHARS), " ({})", occurances).size;
+            // DUP_NUMBER_CHARS decimal digits fit the counter.
+            DAXA_DBG_ASSERT_TRUE_M(occurances < 10'000u, "IMPOSSIBLE CASE, Bump Buffer Size!");
+            name_buffer_used_size = name_buffer_used_size + static_cast<u64>(std::format_to_n(name_buffer.data() + name_buffer_used_size, (DUP_TEXT_CHARS + DUP_NUMBER_CHARS), " ({})", occurances).size);
         }
         name = impl.task_memory.allocate_copy_string(std::string_view{name_buffer.data(), name_buffer_used_size});
 
@@ -1858,8 +1963,8 @@ namespace daxa
             .task_callback = task_callback,
             .task_callback_memory = task_callback_memory,
             .attachments = attachments,
-            .attachment_resources = impl.task_memory.allocate_trivial_span<std::pair<ImplTaskResource *, u32>>(attachments.size()),
-            .attachment_access_groups = impl.task_memory.allocate_trivial_span<std::pair<AccessGroup *, u32>>(attachments.size()),
+            .attachment_resources = impl.task_memory.allocate_trivial_span_fill<std::pair<ImplTaskResource *, u32>>(attachments.size(), {nullptr, ~0u}),
+            .attachment_access_groups = impl.task_memory.allocate_trivial_span_fill<std::pair<AccessGroup *, u32>>(attachments.size(), {nullptr, ~0u}),
             .attachment_shader_blob_size = attachment_shader_blob_size,
             .attachment_shader_blob_alignment = attachment_shader_blob_alignment,
             .attachment_shader_blob = impl.task_memory.allocate_trivial_span<std::byte>(attachment_shader_blob_size, attachment_shader_blob_alignment),
@@ -1880,34 +1985,15 @@ namespace daxa
             for (u32 attach_i = 0; attach_i < impl_task.attachments.size(); ++attach_i)
             {
                 TaskAttachmentInfo & attachment = impl_task.attachments[attach_i];
-                switch (attachment.type)
-                {
-                case TaskAttachmentType::BUFFER:
-                    attachment.value.buffer.translated_view = validate_and_translate_view(impl, attachment.value.buffer.view);
-                    validate_attachment_stages(impl_task, attachment.value.buffer.task_access.stage, attach_i, attachment.value.buffer.name);
-                    break;
-                case TaskAttachmentType::BLAS:
-                    attachment.value.blas.translated_view = validate_and_translate_view(impl, attachment.value.blas.view);
-                    validate_attachment_stages(impl_task, attachment.value.blas.task_access.stage, attach_i, attachment.value.blas.name);
-                    break;
-                case TaskAttachmentType::TLAS:
-                    attachment.value.tlas.translated_view = validate_and_translate_view(impl, attachment.value.tlas.view);
-                    validate_attachment_stages(impl_task, attachment.value.tlas.task_access.stage, attach_i, attachment.value.tlas.name);
-                    break;
-                case TaskAttachmentType::IMAGE:
-                    attachment.value.image.translated_view = validate_and_translate_view(impl, attachment.value.image.view);
-                    validate_attachment_stages(impl_task, attachment.value.image.task_access.stage, attach_i, attachment.value.image.name);
-                    break;
-                default:
-                    DAXA_DBG_ASSERT_TRUE_M(false, "IMPOSSIBLE CASE, STRONG LIKELYHOOD OF UNINITIALIZED DATA OR CORRUPTION!");
-                }
+                validate_and_translate_view(impl, attachment, impl_task.name, attach_i);
+                validate_attachment_stages(impl_task, attachment, attach_i);
             }
         }
 
         impl.tasks.push_back(impl_task);
 
         // Store task name loopup value:
-        u64 const task_index = impl.tasks.size() - 1;
+        u32 const task_index = static_cast<u32>(impl.tasks.size()) - 1u;
         impl.name_to_task_table[name] = {&impl.tasks[task_index], task_index, 1};
     }
 
@@ -1970,8 +2056,8 @@ namespace daxa
                         ImplTaskResource const & resource = impl.resources[resource_index];
                         if (resource.external == nullptr)
                         {
-                            bool const mips_in_bounds = attachment.value.image.translated_view.slice.base_mip_level + attachment.value.image.translated_view.slice.level_count <= resource.info.image.mip_level_count;
-                            bool const layers_in_bounds = attachment.value.image.translated_view.slice.base_array_layer + attachment.value.image.translated_view.slice.layer_count <= resource.info.image.array_layer_count;
+                            [[maybe_unused]] bool const mips_in_bounds = attachment.value.image.translated_view.slice.base_mip_level + attachment.value.image.translated_view.slice.level_count <= resource.info.image.mip_level_count;
+                            [[maybe_unused]] bool const layers_in_bounds = attachment.value.image.translated_view.slice.base_array_layer + attachment.value.image.translated_view.slice.layer_count <= resource.info.image.array_layer_count;
                             DAXA_DBG_ASSERT_TRUE_M(
                                 mips_in_bounds && layers_in_bounds,
                                 std::format(
@@ -1995,8 +2081,8 @@ namespace daxa
                     {
                         u32 resource_index = {};
                         u32 other_resource_index = {};
-                        char const * attachment_name = {};
-                        char const * other_attachment_name = {};
+                        [[maybe_unused]] char const * attachment_name = {};
+                        [[maybe_unused]] char const * other_attachment_name = {};
                         if (attachment.type != TaskAttachmentType::IMAGE)
                         {
                             // buffer, blas, tlas attach infos are identical memory layout :)
@@ -2013,7 +2099,7 @@ namespace daxa
                             other_attachment_name = other_attachment.value.image.name;
                         }
 
-                        bool const either_resource_null = resource_index == ~0u || other_resource_index == ~0u;
+                        [[maybe_unused]] bool const either_resource_null = resource_index == ~0u || other_resource_index == ~0u;
                         DAXA_DBG_ASSERT_TRUE_M(
                             resource_index != other_resource_index || either_resource_null,
                             std::format(
@@ -2192,12 +2278,12 @@ namespace daxa
             bool current_submit_multi_queue_allowed = {};
             TaskAccessType current_submit_first_access_type = {};
 
-            if (&impl.resources[i] == impl.swapchain_image)
+            if (&impl.resources[i] == impl.swapchain_image && !access_timeline.empty())
             {
                 AccessGroup const & last_access_group = access_timeline.back();
 
-                bool const is_last_multi_queue = std::popcount(last_access_group.queue_bits) > 1;
-                bool const is_presented = impl.present.has_value();
+                [[maybe_unused]] bool const is_last_multi_queue = std::popcount(last_access_group.queue_bits) > 1;
+                [[maybe_unused]] bool const is_presented = impl.present.has_value();
                 DAXA_DBG_ASSERT_TRUE_M(!(is_last_multi_queue && is_presented), "ERROR: Swapchain image's last access must not be multi queue concurrent when its presented in the task graph!");
             }
 
@@ -2211,7 +2297,7 @@ namespace daxa
                     current_submit_index = access_group.tasks[0].task->submit_index;
                     current_submit_queue_bitfield = 0u;
                     current_submit_multi_queue_allowed = true;
-                    current_submit_first_access_type = access_timeline.back().type;
+                    current_submit_first_access_type = access_group.type;
                 }
 
                 current_submit_queue_bitfield |= access_group.queue_bits;
@@ -2239,15 +2325,15 @@ namespace daxa
                     std::array<std::string, DAXA_QUEUE_COUNT> submit_per_queue_task_names = {};
                     for (u32 d_ati = 0; d_ati < access_timeline.size(); ++d_ati)
                     {
-                        AccessGroup const & access_group = access_timeline[d_ati];
-                        if (access_group.tasks[0].task->submit_index != current_submit_index)
+                        AccessGroup const & d_access_group = access_timeline[d_ati];
+                        if (d_access_group.tasks[0].task->submit_index != current_submit_index)
                         {
                             continue;
                         }
 
-                        for (u32 d_task = 0; d_task < access_group.tasks.size(); ++d_task)
+                        for (u32 d_task = 0; d_task < d_access_group.tasks.size(); ++d_task)
                         {
-                            ImplTask const * task = access_group.tasks[d_task].task;
+                            ImplTask const * task = d_access_group.tasks[d_task].task;
 
                             submit_per_queue_task_names[queue_to_queue_index(task->queue)].append(std::format("  - \"{}\" access: {}\n", task->name, to_string(access_group.type)));
                         }
@@ -2439,7 +2525,7 @@ namespace daxa
             TasksSubmit & submit = impl.submits[current_submit_index];
             submit.final_schedule_last_batch = batch_i;
 
-            u32 const submit_relative_batch_index = batch_i - submit.final_schedule_first_batch;
+            [[maybe_unused]] u32 const submit_relative_batch_index = batch_i - submit.final_schedule_first_batch;
 
             // Fill tight list of signalled semaphores.
             u32 queue_iter = batch.queue_bits;
@@ -2448,7 +2534,7 @@ namespace daxa
                 u32 const queue_index = queue_bits_to_first_queue_index(queue_iter);
                 queue_iter &= ~queue_index_to_queue_bit(queue_index);
 
-                u32 const prev_queue_batch_cnt = submit.queue_batch_counts[queue_index];
+                [[maybe_unused]] u32 const prev_queue_batch_cnt = submit.queue_batch_counts[queue_index];
                 DAXA_DBG_ASSERT_TRUE_M(
                     prev_queue_batch_cnt == submit_relative_batch_index,
                     "IMPOSSIBLE CASE! Batches must start at submit 0 and consecutive batches must differ by at most one submit index");
@@ -2593,17 +2679,17 @@ namespace daxa
                             i32 const prior_access_timeline_index = static_cast<i32>(access_timeline_index) - 1;
                             i32 const next_access_timeline_index = static_cast<i32>(access_timeline_index) + 1;
                             bool const has_prior_access_group = prior_access_timeline_index >= 0;
-                            bool const has_next_access_group = next_access_timeline_index < resource->access_timeline.size();
+                            bool const has_next_access_group = static_cast<size_t>(next_access_timeline_index) < resource->access_timeline.size();
 
                             bool const reduces_lifetime = !has_prior_access_group && has_next_access_group;
                             bool const increases_lifetime = has_prior_access_group && !has_next_access_group;
                             if (reduces_lifetime)
                             {
-                                heuristic_net_memory_change -= resource->allocation_size;
+                                heuristic_net_memory_change -= static_cast<f32>(resource->allocation_size);
                             }
                             if (increases_lifetime)
                             {
-                                heuristic_net_memory_change += resource->allocation_size;
+                                heuristic_net_memory_change += static_cast<f32>(resource->allocation_size);
                             }
                         }
 
@@ -2683,13 +2769,14 @@ namespace daxa
         {
             ImplTaskResource & resource = impl.resources[resource_i];
 
-            if (resource.access_timeline.size() == 0)
-            {
-                continue;
-            }
-
             if (resource.lifetime_type == TaskResourceLifetimeType::TRANSIENT)
             {
+                // Unused transient resources need no allocation, so their lifetime is irrelevant.
+                if (resource.access_timeline.size() == 0)
+                {
+                    continue;
+                }
+
                 resource.final_schedule_first_batch = ~0u;
                 resource.final_schedule_last_batch = 0u;
                 resource.final_schedule_first_submit = ~0u;
@@ -2713,10 +2800,26 @@ namespace daxa
                     }
                 }
             }
-            else // Persistent and external resources always have all batches as a lifetime
+            else // Persistent and external resources always have all batches as a lifetime.
             {
+                // A truly unused persistent resource needs no allocation and can be skipped.
+                // But a double buffer resource is only unused when BOTH pair members have empty
+                // access timelines: an unused back buffer whose primary IS used must still reserve
+                // dedicated memory across the whole graph so it is never aliased and its cross-frame
+                // contents survive the id swap.
+                bool resource_unused = resource.access_timeline.size() == 0;
+                if (resource.double_buffer_pair_resource.first != nullptr)
+                {
+                    resource_unused = resource_unused && resource.double_buffer_pair_resource.first->access_timeline.size() == 0;
+                }
+                if (resource_unused)
+                {
+                    continue;
+                }
+
                 resource.final_schedule_first_batch = 0u;
-                resource.final_schedule_last_batch = impl.flat_batch_count - 2u; // strange that -2 and not 1 -1 is needed here. Possibly a bug somewhere :(
+                // Must cover the final batch too, otherwise transients used only in the last batch could alias its memory.
+                resource.final_schedule_last_batch = impl.flat_batch_count > 0u ? impl.flat_batch_count - 1u : 0u;
                 resource.final_schedule_first_submit = 0u;
                 resource.final_schedule_last_submit = static_cast<u32>(impl.submits.size()) - 1u;
             }
@@ -2740,7 +2843,18 @@ namespace daxa
         for (u32 r = 0; r < impl.resources.size(); ++r)
         {
             ImplTaskResource & resource = impl.resources[r];
-            if (resource.external == nullptr)
+
+            // Skip unused persistent resources entirely: they need neither allocation nor creation.
+            // A double buffer resource only counts as unused when BOTH pair members are unused, so a
+            // back buffer whose primary is used is still allocated to preserve its cross-frame contents.
+            bool persistent_and_unused = resource.lifetime_type != TaskResourceLifetimeType::TRANSIENT &&
+                                         resource.access_timeline.size() == 0;
+            if (persistent_and_unused && resource.double_buffer_pair_resource.first != nullptr)
+            {
+                persistent_and_unused = resource.double_buffer_pair_resource.first->access_timeline.size() == 0;
+            }
+
+            if (resource.external == nullptr && !persistent_and_unused)
             {
                 non_external_resources_sorted_by_lifetime[non_external_resources_count++] = &resource;
             }
@@ -2778,12 +2892,12 @@ namespace daxa
                 .memory_type_bits = resource.allocation_allowed_memory_type_bits,
             };
 
-            u32 const size_factor = resource.lifetime_type == TaskResourceLifetimeType::PERSISTENT_DOUBLE_BUFFER ? 2u : 1u;
+            // Both members of a double buffer pair are separate resources with separate allocations.
             auto new_allocation = NonExternalResourceAllocation{
                 .resource = &resource,
                 .resource_index = tr,
                 .offset = 0u,
-                .size = new_allocation_memory_requirements.size * size_factor,
+                .size = new_allocation_memory_requirements.size,
             };
             auto new_allocation_first_batch = non_external_resources_sorted_by_lifetime[tr]->final_schedule_first_batch;
             auto new_allocation_last_batch = non_external_resources_sorted_by_lifetime[tr]->final_schedule_last_batch;
@@ -2814,7 +2928,7 @@ namespace daxa
                     // Thus, when aliasing resources used across queues, we have to use the submit lifetimes.
                     // For resource aliasing between resources used on the same queue, we can use the batch lifetimes.
                     auto allocation_resource_queue_access_identical = new_allocation.resource->queue_bits == other_allocation.resource->queue_bits;
-                    auto allocations_used_across_multiple_queues = std::popcount(new_allocation.resource->queue_bits) > 1u || std::popcount(other_allocation.resource->queue_bits) > 1u;
+                    auto allocations_used_across_multiple_queues = std::popcount(new_allocation.resource->queue_bits) > 1 || std::popcount(other_allocation.resource->queue_bits) > 1;
                     bool use_submit_lifetime_granularity = !allocation_resource_queue_access_identical || allocations_used_across_multiple_queues;
 
                     auto allocation_lifetimes_collide = false;
@@ -2880,8 +2994,8 @@ namespace daxa
                 // SANITY CHECK, CAN BE REMOVED
                 for (u32 a = 1; a < allocation_count + 1; ++a)
                 {
-                    NonExternalResourceAllocation & allocation_a = non_external_resource_allocations[a - 1];
-                    NonExternalResourceAllocation & allocation_b = non_external_resource_allocations[a];
+                    [[maybe_unused]] NonExternalResourceAllocation & allocation_a = non_external_resource_allocations[a - 1];
+                    [[maybe_unused]] NonExternalResourceAllocation & allocation_b = non_external_resource_allocations[a];
                     DAXA_DBG_ASSERT_TRUE_M(allocation_a.offset <= allocation_b.offset, "IMPOSSIBLE CASE!");
                 }
             }
@@ -2917,7 +3031,7 @@ namespace daxa
 
                 bool const lifetime_exclusive = a_first_batch > b_last_batch || a_last_batch < b_first_batch;
                 bool const memory_exclusive = allocation_a.offset >= (allocation_b.offset + allocation_b.size) || (allocation_a.offset + allocation_a.size) <= allocation_b.offset;
-                bool const exclusive = lifetime_exclusive || memory_exclusive;
+                [[maybe_unused]] bool const exclusive = lifetime_exclusive || memory_exclusive;
                 DAXA_DBG_ASSERT_TRUE_M(exclusive, "IMPOSSIBLE CASE!");
             }
         }
@@ -3079,7 +3193,7 @@ namespace daxa
                 }
 
                 std::array<char, 256> char_buffer = {};
-                u64 const length = std::format_to_n(char_buffer.data(), char_buffer.size(), "Submit {} Queue {}", s, q).size;
+                u64 const length = static_cast<u64>(std::format_to_n(char_buffer.data(), char_buffer.size(), "Submit {} Queue {}", s, q).size);
                 submit.queue_batch_cmd_recorder_labels[q] = impl.task_memory.allocate_copy_string(std::string_view{char_buffer.data(), length});
             }
         }
@@ -3129,39 +3243,80 @@ namespace daxa
             }
         }
 
-        // All transient images have to be transformed from UNDEFINED to GENERAL layout before their first usage
+        // All transient images have to be transformed from UNDEFINED to GENERAL layout before their first usage.
+        // Transients that alias memory of an earlier resource must also wait for that resources last access.
+        // Without it, the first access of the new resource could overlap the still running last access of the old one.
+        // Aliasing across submits or queues is synchronized by semaphores, only the same submit and queue needs a barrier.
         for (u32 tr = 0u; tr < non_external_resources_sorted_by_lifetime.size(); ++tr)
         {
             ImplTaskResource & resource = *non_external_resources_sorted_by_lifetime[tr];
 
-            if (resource.access_timeline.size() == 0 || resource.kind != TaskResourceKind::IMAGE)
+            if (resource.access_timeline.size() == 0)
             {
                 continue;
             }
 
             if (resource.lifetime_type != TaskResourceLifetimeType::TRANSIENT)
             {
-                // Persistent resources are initialized and cleared via the clear requests.
+                // Persistent resources are initialized and cleared via the clear requests and never alias.
                 continue;
             }
 
             auto & first_access_group = resource.access_timeline[0];
-            DAXA_DBG_ASSERT_TRUE_M(std::popcount(first_access_group.queue_bits) == 1, "IMPOSSIBLE CASE! First image access can never be concurrent on two queues");
+            DAXA_DBG_ASSERT_TRUE_M(std::popcount(first_access_group.queue_bits) == 1, "IMPOSSIBLE CASE! First resource access can never be concurrent on two queues");
             auto const submit_index = first_access_group.tasks[0].task->submit_index;
             auto const queue_index = queue_bits_to_first_queue_index(first_access_group.queue_bits);
             auto const stages = task_stage_to_pipeline_stage(first_access_group.stages);
             auto const access_type_flags = task_access_type_to_access_type(first_access_group.type);
-            auto const first_use_batch = resource.final_schedule_first_batch;
             DAXA_DBG_ASSERT_TRUE_M(impl.submits[submit_index].final_schedule_first_batch <= first_access_group.final_schedule_first_batch, "IMPOSSIBLE CASE! COULD INDICATE ERROR IN SUBMIT CONSTRUCTION PHASE!");
             auto const submit_local_batch_index = first_access_group.final_schedule_first_batch - impl.submits[submit_index].final_schedule_first_batch;
-            tmp_submit_queue_batch_barriers[submit_index].per_queue_batch_barriers[queue_index][submit_local_batch_index].image_barriers.push_back(TaskBarrier{
-                .src_access_group = nullptr,
-                .dst_access_group = &first_access_group,
-                .src_access = AccessConsts::NONE,
-                .dst_access = Access{stages, access_type_flags},
-                .resource = &resource,
-                .layout_operation = ImageLayoutOperation::TO_GENERAL,
-            });
+
+            Access aliased_src_access = AccessConsts::NONE;
+            for (u32 other_i = 0u; other_i < non_external_resources_sorted_by_lifetime.size(); ++other_i)
+            {
+                ImplTaskResource const & other = *non_external_resources_sorted_by_lifetime[other_i];
+                if (&other == &resource || other.access_timeline.size() == 0)
+                {
+                    continue;
+                }
+                bool const memory_overlaps =
+                    other.allocation_offset < resource.allocation_offset + resource.allocation_size &&
+                    resource.allocation_offset < other.allocation_offset + other.allocation_size;
+                if (!memory_overlaps)
+                {
+                    continue;
+                }
+                AccessGroup const & other_last_access_group = other.access_timeline.back();
+                bool const other_used_before = other_last_access_group.final_schedule_last_batch < first_access_group.final_schedule_first_batch;
+                bool const same_submit = other_last_access_group.tasks[0].task->submit_index == submit_index;
+                bool const same_queue = other_last_access_group.queue_bits == first_access_group.queue_bits;
+                if (other_used_before && same_submit && same_queue)
+                {
+                    aliased_src_access = aliased_src_access | Access{task_stage_to_pipeline_stage(other_last_access_group.stages), task_access_type_to_access_type(other_last_access_group.type)};
+                }
+            }
+
+            if (resource.kind == TaskResourceKind::IMAGE)
+            {
+                tmp_submit_queue_batch_barriers[submit_index].per_queue_batch_barriers[queue_index][submit_local_batch_index].image_barriers.push_back(TaskBarrier{
+                    .src_access_group = nullptr,
+                    .dst_access_group = &first_access_group,
+                    .src_access = aliased_src_access,
+                    .dst_access = Access{stages, access_type_flags},
+                    .resource = &resource,
+                    .layout_operation = ImageLayoutOperation::TO_GENERAL,
+                });
+            }
+            else if (aliased_src_access.stages != PipelineStageFlagBits::NONE)
+            {
+                tmp_submit_queue_batch_barriers[submit_index].per_queue_batch_barriers[queue_index][submit_local_batch_index].barriers.push_back(TaskBarrier{
+                    .src_access_group = nullptr,
+                    .dst_access_group = &first_access_group,
+                    .src_access = aliased_src_access,
+                    .dst_access = Access{stages, access_type_flags},
+                    .resource = &resource,
+                });
+            }
         }
 
         // Create barriers between each access group for each resource
@@ -3260,7 +3415,7 @@ namespace daxa
         {
             TasksSubmit & submit = impl.submits[s];
 
-            u32 const queue_count = std::popcount(submit.queue_bits);
+            u32 const queue_count = static_cast<u32>(std::popcount(submit.queue_bits));
             submit.queue_indices = impl.task_memory.allocate_trivial_span<u32>(queue_count);
 
             // Fill tight list of signalled semaphores.
@@ -3296,7 +3451,21 @@ namespace daxa
         /// ==== CREATE EXTERNAL/DOUBLE_BUFFER RESOURCE LISTS +++ CREATE AND INITIALIZE RESOURCE CLEAR REQUESTS ====
         /// ========================================================================================================
 
-        u32 external_resource_count = static_cast<u32>(impl.resources.size()) - non_external_resources_count;
+        // Unused persistent resources are neither external nor in non_external_resources_count, so count directly.
+        impl.persistent_resource_queue_bits = 0u;
+        for (u32 r = 0; r < impl.resources.size(); ++r)
+        {
+            if (impl.resources[r].external == nullptr && impl.resources[r].lifetime_type != TaskResourceLifetimeType::TRANSIENT)
+            {
+                impl.persistent_resource_queue_bits |= impl.resources[r].queue_bits;
+            }
+        }
+
+        u32 external_resource_count = 0u;
+        for (u32 r = 0; r < impl.resources.size(); ++r)
+        {
+            external_resource_count += impl.resources[r].external != nullptr ? 1u : 0u;
+        }
         impl.external_resources = impl.task_memory.allocate_trivial_span<std::pair<ImplTaskResource *, u32>>(external_resource_count);
         u32 tmp_current_external_resource = 0;
 
@@ -3377,7 +3546,7 @@ namespace daxa
         // Validate the swapchain image we use was not yet presented to
         if (impl.swapchain_image)
         {
-            bool const swapchain_image_unused = impl.swapchain_image->access_timeline.size() == 0 && !impl.present.has_value();
+            [[maybe_unused]] bool const swapchain_image_unused = impl.swapchain_image->access_timeline.size() == 0 && !impl.present.has_value();
             DAXA_DBG_ASSERT_TRUE_M(!impl.swapchain_image->external->was_presented || swapchain_image_unused, "ERROR: The swapchain image was already presented to and can not be used in actions of this graph!");
         }
 
@@ -3398,7 +3567,7 @@ namespace daxa
             // Check if id changed
             // Set new id
             bool did_id_change = false;
-            auto validate_id = [&](auto id)
+            auto validate_id = [&]([[maybe_unused]] auto id)
             {
                 DAXA_DBG_ASSERT_TRUE_M(
                     impl.info.device.is_id_valid(id),
@@ -3482,7 +3651,7 @@ namespace daxa
                     // Validate edge case for multi queue access on images:
                     bool const transform_to_general = !external->pre_graph_is_general_layout;
                     bool const first_access_multi_queue_concurrent = std::popcount(resource->access_timeline[0].queue_bits) > 1;
-                    bool const illegal_first_access = first_access_multi_queue_concurrent && transform_to_general;
+                    [[maybe_unused]] bool const illegal_first_access = first_access_multi_queue_concurrent && transform_to_general;
                     DAXA_DBG_ASSERT_TRUE_M(
                         !illegal_first_access,
                         std::format(
@@ -3593,13 +3762,27 @@ namespace daxa
             auto [resource, resource_index] = impl.resource_clear_requests[clear_i];
             DAXA_DBG_ASSERT_TRUE_M(resource->lifetime_type != TaskResourceLifetimeType::TRANSIENT, "IMPOSSIBLE CASE! IT SHOULD BE IMPOSSIBLE TO APPLY A CLEAR TO A NON-PERSISTENT TASK RESOURCE!");
 
-            AccessGroup const & first_access = resource->access_timeline[0];
-            DAXA_DBG_ASSERT_TRUE_M(std::popcount(first_access.queue_bits) == 1, "IMPOSSIBLE CASE! ALL IMAGES FIRST ACCESS MUST BE ON A SINGLE QUEUE! THIS SHOULD BE VALIDATED IN COMPILATION!");
-            
-            u32 first_access_queue_index = queue_bits_to_first_queue_index(first_access.queue_bits);
-            u32 first_access_submit_index = first_access.tasks[0].task->submit_index;
 
-            if (resource->kind == TaskResourceKind::IMAGE && !resource->access_timeline.empty())
+            u32 first_access_queue_index = {};
+            u32 first_access_submit_index = {};
+
+            const bool resource_used = resource->access_timeline.size() > 0;
+            if (resource_used)
+            {
+                AccessGroup const & first_access = resource->access_timeline[0];
+                DAXA_DBG_ASSERT_TRUE_M(std::popcount(first_access.queue_bits) == 1, "IMPOSSIBLE CASE! ALL IMAGES FIRST ACCESS MUST BE ON A SINGLE QUEUE! THIS SHOULD BE VALIDATED IN COMPILATION!");
+                
+                first_access_queue_index = queue_bits_to_first_queue_index(first_access.queue_bits);
+                first_access_submit_index = first_access.tasks[0].task->submit_index;
+            }
+
+            bool resource_unused = resource->access_timeline.empty();
+            if (resource->double_buffer_pair_resource.first != nullptr)
+            {
+                resource_unused = resource_unused && resource->double_buffer_pair_resource.first->access_timeline.empty();
+            }
+
+            if (resource->kind == TaskResourceKind::IMAGE && !resource_unused)
             {
                 image_initializations[first_access_submit_index][first_access_queue_index].push_back(TaskBarrier{
                     .src_access_group = {},
@@ -3611,7 +3794,11 @@ namespace daxa
                 });
             }
 
-            resource_clears[first_access_submit_index][first_access_queue_index].push_back({ resource, resource_index });
+            // Unused persistent resources are neither allocated nor created, so they have no id to clear.
+            if (!resource_unused)
+            {
+                resource_clears[first_access_submit_index][first_access_queue_index].push_back({ resource, resource_index });
+            }
 
             // Reset clear reqest index within resource
             resource->clear_request_index = ~0u;
@@ -3647,8 +3834,9 @@ namespace daxa
             if (submit_index == 0)
             {
                 // In the first submission, we wait on all queues that touched external resource prior to this graph.
-                u32 initial_wait_queue_bits = external_resource_queue_bits;
-                wait_queue_submit_indices = tmp_memory.allocate_trivial_span<std::pair<Queue, u64>>(std::popcount(initial_wait_queue_bits));
+                // Persistent resources were last used by the previous execution on their queues, wait on those as well.
+                u32 initial_wait_queue_bits = external_resource_queue_bits | impl.persistent_resource_queue_bits;
+                wait_queue_submit_indices = tmp_memory.allocate_trivial_span<std::pair<Queue, u64>>(static_cast<u64>(std::popcount(initial_wait_queue_bits)));
                 u32 queue_iter = initial_wait_queue_bits;
                 u32 i = 0;
                 while (queue_iter)
@@ -3758,7 +3946,7 @@ namespace daxa
                         cr.clear_image(ImageClearInfo{
                             .image = resource_clear.resource->id.image,
                             .slice = device.image_view_info(resource_clear.resource->id.image.default_view()).value().slice,
-                            .clear_value = ClearValue{std::array{0u, 0u, 0u, 0u}},
+                            .clear_value = daxa::is_format_depth_stencil(resource_clear.resource->info.image.format) ? ClearValue{DepthValue{0.0f, 0u}} : ClearValue{std::array{0u, 0u, 0u, 0u}},
                         });
                     }
                     else
@@ -3767,9 +3955,12 @@ namespace daxa
                     }
 
                     // Merge first accesses
-                    auto const & first_access_group = resource_clear.resource->access_timeline[0];
-                    auto first_access = Access{task_stage_to_pipeline_stage(first_access_group.stages), to_access_type(first_access_group.type)};
-                    post_clear_first_access_merged = post_clear_first_access_merged | first_access;
+                    if (resource_clear.resource->access_timeline.size() > 0)
+                    {
+                        auto const & first_access_group = resource_clear.resource->access_timeline[0];
+                        auto first_access = Access{task_stage_to_pipeline_stage(first_access_group.stages), to_access_type(first_access_group.type)};
+                        post_clear_first_access_merged = post_clear_first_access_merged | first_access;
+                    }
                 }
 
                 // Insert resource clear to first access barrier

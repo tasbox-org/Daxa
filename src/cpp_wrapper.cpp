@@ -233,7 +233,7 @@ auto daxa_result_to_string(daxa_Result result) -> std::string_view
 };
 
 template <usize N = 1>
-void check_result(daxa_Result result, char const * message, std::array<daxa_Result, N> allowed_codes = {DAXA_RESULT_SUCCESS})
+void check_result(daxa_Result result, [[maybe_unused]] char const * message, std::array<daxa_Result, N> allowed_codes = {DAXA_RESULT_SUCCESS})
 {
     bool result_allowed = false;
     for (auto allowed_code : allowed_codes)
@@ -737,6 +737,14 @@ namespace daxa
             "failed to collect garbage");
     }
 
+    auto Device::get_calibrated_timestamps() const -> CalibratedTimestamps
+    {
+        CalibratedTimestamps ret = {};
+        auto result = daxa_dvc_get_calibrated_timestamps(rc_cast<daxa_Device>(this->object), &ret.device_timestamp, &ret.host_timestamp, &ret.max_deviation);
+        check_result(result, "failed to get calibrated timestamps");
+        return ret;
+    }
+
     auto Device::properties() const -> DeviceProperties const &
     {
         return *r_cast<DeviceProperties const *>(daxa_dvc_properties(rc_cast<daxa_Device>(object)));
@@ -878,7 +886,7 @@ namespace daxa
 
     void TimelineSemaphore::signal_value(u64 value)
     {
-        auto result = daxa_timeline_semaphore_signal_value(r_cast<daxa_TimelineSemaphore>(this->object), value);
+        [[maybe_unused]] auto result = daxa_timeline_semaphore_signal_value(r_cast<daxa_TimelineSemaphore>(this->object), value);
         DAXA_DBG_ASSERT_TRUE_M(result == DAXA_RESULT_SUCCESS, "failed to signal timeline semaphore");
     }
 
@@ -988,12 +996,12 @@ namespace daxa
         auto result = daxa_swp_acquire_next_image(r_cast<daxa_Swapchain>(this->object), r_cast<daxa_ImageId *>(&ret));
         if (result == DAXA_RESULT_ERROR_OUT_OF_DATE_KHR ||
             result == DAXA_RESULT_ERROR_SURFACE_LOST_KHR ||
-            result == DAXA_RESULT_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT ||
-            result == DAXA_RESULT_SUBOPTIMAL_KHR)
+            result == DAXA_RESULT_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
         {
             return {};
         }
-        else if (result == DAXA_RESULT_SUCCESS)
+        // A suboptimal acquire still hands out a valid image that must be presented.
+        else if (result == DAXA_RESULT_SUCCESS || result == DAXA_RESULT_SUBOPTIMAL_KHR)
         {
             return ret;
         }
@@ -1029,6 +1037,32 @@ namespace daxa
         auto gpu_value = *r_cast<TimelineSemaphore const *>(daxa_swp_gpu_timeline_semaphore(rc_cast<daxa_Swapchain>(this->object)));
         auto cpu_value = daxa_swp_current_cpu_timeline_value(rc_cast<daxa_Swapchain>(this->object));
         return std::pair{gpu_value, cpu_value};
+    }
+
+    auto Swapchain::current_present_id() const -> u64
+    {
+        return daxa_swp_current_present_id(rc_cast<daxa_Swapchain>(this->object));
+    }
+
+    auto Swapchain::wait_for_present(u64 present_id, u64 timeout_nanoseconds) const -> bool
+    {
+        auto result = daxa_swp_wait_for_present(rc_cast<daxa_Swapchain>(this->object), present_id, timeout_nanoseconds);
+        if (result == DAXA_RESULT_SUCCESS)
+        {
+            return true;
+        }
+        // NOTE: SUBOPTIMAL is reported as not presented. It does say the present completed, but it also says the
+        // swapchain no longer matches the surface, and it is not worth guessing what the timing means then.
+        if (result == DAXA_RESULT_TIMEOUT ||
+            result == DAXA_RESULT_SUBOPTIMAL_KHR ||
+            result == DAXA_RESULT_ERROR_OUT_OF_DATE_KHR ||
+            result == DAXA_RESULT_ERROR_SURFACE_LOST_KHR ||
+            result == DAXA_RESULT_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT)
+        {
+            return false;
+        }
+        check_result(result, "failed to wait for present");
+        return false;
     }
 
     auto Swapchain::info() const -> SwapchainInfo const &
@@ -1311,7 +1345,7 @@ namespace daxa
 
     void CommandRecorder::wait_events(daxa::Span<EventWaitInfo const> const & infos)
     {
-        daxa_cmd_wait_events(
+        (void)daxa_cmd_wait_events(
             this->internal, r_cast<daxa_EventSignalInfo const *>(infos.data()), infos.size());
     }
 
@@ -2453,4 +2487,11 @@ namespace daxa
     }
 
     // -- End Misc ---
+
+    auto format_info(Format format) -> FormatInfo { return std::bit_cast<FormatInfo>(daxa_format_info(std::bit_cast<VkFormat>(format))); }
+    auto is_format_depth(Format format) -> bool { return daxa_is_format_depth(std::bit_cast<VkFormat>(format)); }
+    auto is_format_stencil(Format format) -> bool { return daxa_is_format_stencil(std::bit_cast<VkFormat>(format)); }
+    auto is_format_depth_stencil(Format format) -> bool { return daxa_is_format_depth_stencil(std::bit_cast<VkFormat>(format)); }
+    auto is_format_float(Format format) -> bool { return daxa_is_format_float(std::bit_cast<VkFormat>(format)); }
+    auto is_format_int(Format format) -> bool { return daxa_is_format_int(std::bit_cast<VkFormat>(format)); }
 } // namespace daxa

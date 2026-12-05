@@ -20,13 +20,13 @@ if (DAXA_ENABLE_TESTS AND NOT TARGET glfw)
     message(FATAL_ERROR "Tests not supported by vcpkg port")
 endif()
 
-if (DAXA_ENABLE_UTILS_IMGUI AND NOT TARGET imgui::imgui AND NOT TARGET implot::implot)
+if (DAXA_ENABLE_UTILS_IMGUI AND NOT TARGET imgui::imgui)
     message(FATAL_ERROR "ImGui not supported by vcpkg port")
 
     FetchContent_Declare(
         imgui
         GIT_REPOSITORY https://github.com/ocornut/imgui
-        GIT_TAG        fdc084f532189fda8474079f79e74fa5e3541c9f
+        GIT_TAG        v1.92.6-docking
     )
 
     FetchContent_GetProperties(imgui)
@@ -40,40 +40,21 @@ if (DAXA_ENABLE_UTILS_IMGUI AND NOT TARGET imgui::imgui AND NOT TARGET implot::i
             ${imgui_SOURCE_DIR}/imgui_widgets.cpp
             ${imgui_SOURCE_DIR}/imgui_tables.cpp)
 
-        target_include_directories(lib_imgui PUBLIC
+        target_include_directories(lib_imgui SYSTEM PUBLIC
             ${imgui_SOURCE_DIR}
             ${imgui_SOURCE_DIR}/backends
             ${Vulkan_INCLUDE_DIRS})
+        if(NOT (CMAKE_CXX_COMPILER_ID STREQUAL "MSVC"))
+            target_compile_options(lib_imgui PRIVATE -Wno-nontrivial-memcall)
+        endif()
 
         if(TARGET glfw)
             target_sources(lib_imgui PRIVATE ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp)
             target_link_libraries(lib_imgui PRIVATE glfw)
-            target_include_directories(lib_imgui PUBLIC ${glfw_SOURCE_DIR}/include)
+            target_include_directories(lib_imgui SYSTEM PUBLIC ${glfw_SOURCE_DIR}/include)
         endif()
 
         add_library(imgui::imgui ALIAS lib_imgui)
-    endif()
-
-    FetchContent_Declare(
-        implot
-        GIT_REPOSITORY https://github.com/epezent/implot
-        GIT_TAG        v0.17
-        EXCLUDE_FROM_ALL
-    )
-
-    FetchContent_GetProperties(implot)
-    if(NOT implot_POPULATED)
-        FetchContent_MakeAvailable(implot)
-
-        add_library(lib_implot
-            ${implot_SOURCE_DIR}/implot.cpp
-            ${implot_SOURCE_DIR}/implot_items.cpp
-            ${implot_SOURCE_DIR}/implot_demo.cpp)
-
-        target_include_directories(lib_implot PUBLIC ${implot_SOURCE_DIR})
-        target_link_libraries(lib_implot PRIVATE imgui::imgui)
-
-        add_library(implot::implot ALIAS lib_implot)
     endif()
 endif()
 

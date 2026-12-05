@@ -4,6 +4,8 @@
 #include "impl_device.hpp"
 #include "impl_features.hpp"
 
+#include <daxa/profiling.hpp>
+
 #include <algorithm>
 #include <vector>
 
@@ -33,12 +35,19 @@ auto daxa_create_instance(daxa_InstanceInfo const * info, daxa_Instance * out_in
     // Check existence of extensions:
     std::vector<VkExtensionProperties> instance_extensions = {};
     uint32_t instance_extension_count = {};
-    daxa_Result result = static_cast<daxa_Result>(vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, nullptr));
-    _DAXA_RETURN_IF_ERROR(result, result);
+    daxa_Result result;
+    {
+        DAXA_PROFILE_SCOPE("vkEnumerateInstanceExtensionProperties");
+        result = static_cast<daxa_Result>(vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, nullptr));
+        _DAXA_RETURN_IF_ERROR(result, result);
+    }
 
     instance_extensions.resize(instance_extension_count);
-    result = static_cast<daxa_Result>(vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, instance_extensions.data()));
-    _DAXA_RETURN_IF_ERROR(result, result);
+    {
+        DAXA_PROFILE_SCOPE("vkEnumerateInstanceExtensionProperties");
+        result = static_cast<daxa_Result>(vkEnumerateInstanceExtensionProperties(nullptr, &instance_extension_count, instance_extensions.data()));
+        _DAXA_RETURN_IF_ERROR(result, result);
+    }
 
     std::vector<char const *> enabled_extensions{};
     enabled_extensions.reserve(implicit_extensions.size() + explicit_extensions.size());
@@ -96,13 +105,20 @@ auto daxa_create_instance(daxa_InstanceInfo const * info, daxa_Instance * out_in
         .enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size()),
         .ppEnabledExtensionNames = enabled_extensions.data(),
     };
-    result = static_cast<daxa_Result>(vkCreateInstance(&instance_ci, nullptr, &ret.vk_instance));
+    {
+        DAXA_PROFILE_SCOPE("vkCreateInstance");
+        result = static_cast<daxa_Result>(vkCreateInstance(&instance_ci, nullptr, &ret.vk_instance));
+    }
     _DAXA_RETURN_IF_ERROR(result, result);
 
     result = ret.initialize_physical_devices();
+    if (result != DAXA_RESULT_SUCCESS)
+    {
+        vkDestroyInstance(ret.vk_instance, nullptr);
+    }
     _DAXA_RETURN_IF_ERROR(result, result);
 
-    ret.strong_count = 1;
+    ret.ref_count = 1;
     *out_instance = new daxa_ImplInstance{};
     **out_instance = std::move(ret);
     return DAXA_RESULT_SUCCESS;
@@ -110,6 +126,7 @@ auto daxa_create_instance(daxa_InstanceInfo const * info, daxa_Instance * out_in
 
 auto daxa_ImplInstance::initialize_physical_devices() -> daxa_Result
 {
+    DAXA_PROFILE_SCOPE(__FUNCTION__);
     u32 device_count = {};
     daxa_Result result = static_cast<daxa_Result>(vkEnumeratePhysicalDevices(this->vk_instance, &device_count, nullptr));
     _DAXA_RETURN_IF_ERROR(result, result);
@@ -123,6 +140,7 @@ auto daxa_ImplInstance::initialize_physical_devices() -> daxa_Result
 
     for (u32 i = 0; i < device_count; ++i)
     {
+        DAXA_PROFILE_SCOPE("query physical device");
         auto & internals = this->device_internals[i];
         auto & properties = this->device_properties[i];
         internals.vk_handle = vk_physical_devices[i];
@@ -161,7 +179,7 @@ auto daxa_instance_choose_device(daxa_Instance self, daxa_ImplicitFeatureFlags d
             info->max_allowed_buffers <= props.limits.max_descriptor_set_storage_buffers &&
             info->max_allowed_images <= props.limits.max_descriptor_set_storage_images &&
             info->max_allowed_images <= props.limits.max_descriptor_set_sampled_images &&
-            info->max_allowed_images <= props.limits.max_descriptor_set_storage_images;
+            info->max_allowed_samplers <= props.limits.max_descriptor_set_samplers;
         if (props.acceleration_structure_properties.has_value)
         {
             matches_info = matches_info &&
@@ -221,7 +239,7 @@ auto daxa_instance_create_device_2(daxa_Instance self, daxa_DeviceInfo2 const * 
         *out_device);
     _DAXA_RETURN_IF_ERROR(result, result);
 
-    self->inc_weak_refcnt();
+    self->inc_child_refcnt();
     return result;
 }
 

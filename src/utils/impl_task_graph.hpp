@@ -7,6 +7,7 @@
 #include <daxa/utils/task_graph.hpp>
 #include <daxa/utils/task_graph_types.hpp>
 #include <memory_resource>
+#include <atomic>
 
 // This file should house the rewrite of taskgraph.
 // Please DO NOT INCLUDE ANY existing impl TG headers.
@@ -43,7 +44,7 @@ namespace daxa
         EXCLUSIVE
     };
 
-    auto queue_to_queue_index(daxa::Queue queue) -> u32
+    inline auto queue_to_queue_index(daxa::Queue queue) -> u32
     {
         u32 offsets[3] = {
             0,
@@ -53,7 +54,7 @@ namespace daxa
         return offsets[static_cast<u32>(queue.type)] + queue.index;
     }
 
-    auto queue_index_to_queue(u32 flat_index) -> daxa::Queue
+    inline auto queue_index_to_queue(u32 flat_index) -> daxa::Queue
     {
         daxa::Queue queues[] = {
             daxa::QUEUE_MAIN,
@@ -67,12 +68,12 @@ namespace daxa
         return queues[flat_index];
     }
 
-    auto queue_bits_to_first_queue_index(u32 queue_bits) -> u32
+    inline auto queue_bits_to_first_queue_index(u32 queue_bits) -> u32
     {
         return 31u - static_cast<u32>(std::countl_zero(queue_bits));
     }
 
-    auto queue_index_to_queue_bit(u32 queue_index) -> u32
+    inline auto queue_index_to_queue_bit(u32 queue_index) -> u32
     {
         return 1u << queue_index;
     }
@@ -190,7 +191,7 @@ namespace daxa
     {
         BufferId* buffer_id;
         DeviceAddress* buffer_address;
-        TlasId* tlas_id; 
+        TlasId* tlas_id;
         DeviceAddress* tlas_address;
         std::span<ImageViewId> image_view_ids;
         std::span<ImageViewIndex> image_view_indices;
@@ -198,20 +199,20 @@ namespace daxa
 
     struct ImplTask
     {
-        std::string_view name = {};                                 
-        void (*task_callback)(daxa::TaskInterface, void*) = {};     
+        std::string_view name = {};
+        void (*task_callback)(daxa::TaskInterface, void*) = {};
         u64* task_callback_memory = {};                             // holds callback captured variables
-        std::span<TaskAttachmentInfo> attachments = {};             
+        std::span<TaskAttachmentInfo> attachments = {};
         std::span<std::pair<ImplTaskResource*, u32>> attachment_resources = {};
         std::span<std::pair<AccessGroup*, u32>> attachment_access_groups = {};      // set when compiling
-        u32 attachment_shader_blob_size = {};                       
-        u32 attachment_shader_blob_alignment = {};            
-        std::span<std::byte> attachment_shader_blob = {};      
+        u32 attachment_shader_blob_size = {};
+        u32 attachment_shader_blob_alignment = {};
+        std::span<std::byte> attachment_shader_blob = {};
         std::span<AttachmentShaderBlobSection> attachment_shader_blob_sections = {};
         std::span<std::span<ImageViewId>> attachment_image_views = {};
-        TaskType task_type = {};                                    
-        Queue queue = {};        
-        u32 submit_index = {};                                   
+        TaskType task_type = {};
+        Queue queue = {};
+        u32 submit_index = {};
         u32 final_schedule_batch = {};
     };
 
@@ -249,7 +250,7 @@ namespace daxa
             TlasId tlas;
             ImageId image;
         } id = {.buffer = {}};
-        
+
         u32 pre_graph_queue_bits = 0u;
         bool pre_graph_is_general_layout = false;
         bool was_presented = false;
@@ -302,7 +303,7 @@ namespace daxa
 
     struct ImplTaskGraph final : ImplHandle
     {
-        ImplTaskGraph(TaskGraphInfo a_info); 
+        ImplTaskGraph(TaskGraphInfo a_info);
         ~ImplTaskGraph();
 
         static inline std::atomic_uint32_t exec_unique_next_index = 1;
@@ -323,11 +324,12 @@ namespace daxa
         ArenaDynamicArray8k<TasksSubmit> submits = {};
         u32 flat_batch_count = {};                                                                              // total batch count ignoring async compute;
         u32 queue_bits = {};
+        u32 persistent_resource_queue_bits = {};                                                                // queues using graph owned persistent resources
         daxa::MemoryBlock resource_memory_block = {};
         std::optional<daxa::TransferMemoryPool> staging_memory = {};
         std::optional<TaskGraphPresent> present = {};
         ImplTaskResource* swapchain_image = nullptr;
-        
+
         static void zero_ref_callback(ImplHandle const * handle);
     };
 

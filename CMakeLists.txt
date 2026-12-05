@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.28)
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/warnings.cmake")
 
@@ -108,10 +108,6 @@ if(DAXA_ENABLE_UTILS_IMGUI)
     target_link_libraries(daxa
         PUBLIC
         imgui::imgui
-    )
-    target_link_libraries(daxa
-        PUBLIC
-        implot::implot
     )
 endif()
 if(DAXA_ENABLE_UTILS_MEM)

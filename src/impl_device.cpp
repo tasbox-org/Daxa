@@ -8,11 +8,19 @@
 #include "impl_features.hpp"
 #include "impl_swapchain.hpp"
 #include "impl_instance.hpp"
+#include <daxa/profiling.hpp>
 
 /// --- Begin Helpers ---
 
 namespace
 {
+    // Resources are shared across all queue families.
+    // Concurrent sharing requires at least two distinct families, with a single family it must be exclusive.
+    auto resource_sharing_mode(daxa_Device self) -> VkSharingMode
+    {
+        return self->valid_vk_queue_type_count > 1 ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE;
+    }
+
     auto initialize_image_create_info_from_image_info(daxa_Device self, daxa_ImageInfo const & image_info) -> VkImageCreateInfo
     {
         DAXA_DBG_ASSERT_TRUE_M(std::popcount(image_info.sample_count) == 1 && image_info.sample_count <= 8, "image samples must be power of two and between 1 and 64(inclusive)");
@@ -40,7 +48,7 @@ namespace
             .samples = static_cast<VkSampleCountFlagBits>(image_info.sample_count),
             .tiling = VK_IMAGE_TILING_OPTIMAL,
             .usage = image_info.usage,
-            .sharingMode = VK_SHARING_MODE_CONCURRENT,
+            .sharingMode = resource_sharing_mode(self),
             .queueFamilyIndexCount = self->valid_vk_queue_type_count,
             .pQueueFamilyIndices = self->valid_vk_queue_families.data(),
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
@@ -174,7 +182,7 @@ auto create_buffer_helper(daxa_Device self, daxa_BufferInfo const * info, daxa_B
         .flags = {},
         .size = static_cast<VkDeviceSize>(ret.info.size),
         .usage = create_buffer_use_flags(self),
-        .sharingMode = VK_SHARING_MODE_CONCURRENT,                  // Buffers are always shared.
+        .sharingMode = resource_sharing_mode(self),
         .queueFamilyIndexCount = self->valid_vk_queue_type_count, // Buffers are always shared across all queues.
         .pQueueFamilyIndices = self->valid_vk_queue_families.data(),
     };
@@ -224,8 +232,10 @@ auto create_buffer_helper(daxa_Device self, daxa_BufferInfo const * info, daxa_B
         bool const invalidMemoryFlags = info->memory_flags != DAXA_MEMORY_FLAG_NONE;
         if (invalidMemoryFlags)
         {
-            _DAXA_RETURN_IF_ERROR(DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION, DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION);
+            // Must be stored in result, the on-error defer keys off it.
+            result = DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION;
         }
+        _DAXA_RETURN_IF_ERROR(result, result);
 
         // copy flags from memory block to buffer info.
         ret.info.memory_flags = opt_memory_block->info.flags;
@@ -240,13 +250,10 @@ auto create_buffer_helper(daxa_Device self, daxa_BufferInfo const * info, daxa_B
             opt_offset,
             hot_data.vk_buffer,
             {}));
-        if (result != DAXA_RESULT_SUCCESS)
-        {
-            vkDestroyBuffer(self->vk_device, hot_data.vk_buffer, nullptr);
-        }
+        // On failure the defer destroys the buffer.
         _DAXA_RETURN_IF_ERROR(result, result)
 
-        opt_memory_block->inc_weak_refcnt();
+        opt_memory_block->inc_child_refcnt();
         if (host_accessible)
         {
             hot_data.host_address = static_cast<void *>(static_cast<u8 *>(opt_memory_block->alloc_info.pMappedData) + opt_offset);
@@ -315,14 +322,17 @@ auto create_image_helper(daxa_Device self, daxa_ImageInfo const * info, daxa_Ima
     {
         if (result != DAXA_RESULT_SUCCESS)
         {
-            if (ret.vk_image)
-            {
-                vmaDestroyImage(self->vma_allocator, ret.vk_image, ret.vma_allocation);
-            }
             if (ret.view_slot.vk_image_view)
             {
                 vkDestroyImageView(self->vk_device, ret.view_slot.vk_image_view, nullptr);
             }
+            if (ret.vk_image)
+            {
+                // A null allocation (memory block images) only destroys the image.
+                vmaDestroyImage(self->vma_allocator, ret.vk_image, ret.vma_allocation);
+            }
+            // Must come last, it clears the slot.
+            self->gpu_sro_table.image_slots.unsafe_destroy_zombie_slot(id);
         }
     };
 
@@ -400,8 +410,10 @@ auto create_image_helper(daxa_Device self, daxa_ImageInfo const * info, daxa_Ima
         bool const invalidMemoryFlags = info->memory_flags != DAXA_MEMORY_FLAG_NONE;
         if (invalidMemoryFlags)
         {
-            _DAXA_RETURN_IF_ERROR(DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION, DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION);
+            // Must be stored in result, the on-error defer keys off it.
+            result = DAXA_RESULT_ERROR_ALLOC_FLAGS_MUST_BE_ZERO_ON_BLOCK_ALLOCATION;
         }
+        _DAXA_RETURN_IF_ERROR(result, result);
 
         // copy flags from memory block to image info.
         ret.info.memory_flags = opt_memory_block->info.flags;
@@ -416,17 +428,14 @@ auto create_image_helper(daxa_Device self, daxa_ImageInfo const * info, daxa_Ima
             opt_offset,
             ret.vk_image,
             {}));
-        if (result != DAXA_RESULT_SUCCESS)
-        {
-            vkDestroyImage(self->vk_device, ret.vk_image, nullptr);
-        }
+        // On failure the defer destroys the image.
         _DAXA_RETURN_IF_ERROR(result, result);
 
         vk_image_view_create_info.image = ret.vk_image;
         result = static_cast<daxa_Result>(vkCreateImageView(self->vk_device, &vk_image_view_create_info, nullptr, &ret.view_slot.vk_image_view));
         _DAXA_RETURN_IF_ERROR(result, DAXA_RESULT_FAILED_TO_CREATE_DEFAULT_IMAGE_VIEW);
 
-        opt_memory_block->inc_weak_refcnt();
+        opt_memory_block->inc_child_refcnt();
     }
 
     if ((self->instance->info.flags & InstanceFlagBits::DEBUG_UTILS) != InstanceFlagBits::NONE && info->name.size != 0)
@@ -475,11 +484,21 @@ auto create_acceleration_structure_helper(
     bool owns_buffer_external = false) -> daxa_Result
 {
     daxa_Result result = DAXA_RESULT_SUCCESS;
+    // An owned external buffer is handed over to the acceleration structure.
+    // Once the slot exists, the slot's on-error defer destroys it. Before that, it must be destroyed here.
+    auto destroy_owned_external_buffer = [&]()
+    {
+        if (buffer != nullptr && owns_buffer_external)
+        {
+            [[maybe_unused]] auto const _ignore = daxa_dvc_destroy_buffer(self, *buffer);
+        }
+    };
     // --- Begin Parameter Validation ---
 
     if ((self->properties.implicit_features & DAXA_IMPLICIT_FEATURE_FLAG_BASIC_RAY_TRACING) == 0)
     {
         result = DAXA_RESULT_INVALID_WITHOUT_ENABLING_RAY_TRACING;
+        destroy_owned_external_buffer();
     }
     _DAXA_RETURN_IF_ERROR(result, result);
 
@@ -489,6 +508,7 @@ auto create_acceleration_structure_helper(
     if (!slot_opt.has_value())
     {
         result = DAXA_RESULT_EXCEEDED_MAX_ACCELERATION_STRUCTURES;
+        destroy_owned_external_buffer();
     }
     _DAXA_RETURN_IF_ERROR(result, result);
 
@@ -497,11 +517,13 @@ auto create_acceleration_structure_helper(
     {
         if (result != DAXA_RESULT_SUCCESS)
         {
-            table.unsafe_destroy_zombie_slot(id);
-            if (!ret.buffer_id.is_empty())
+            // Only destroy buffers this acceleration structure owns, never a user provided one.
+            // Must happen before the slot is cleared.
+            if (ret.owns_buffer && !ret.buffer_id.is_empty())
             {
                 [[maybe_unused]] auto const _ignore = daxa_dvc_destroy_buffer(self, ret.buffer_id);
             }
+            table.unsafe_destroy_zombie_slot(id);
         }
     };
 
@@ -806,7 +828,7 @@ auto daxa_dvc_buffer_memory_requirements(daxa_Device self, daxa_BufferInfo const
         .flags = {},
         .size = static_cast<VkDeviceSize>(info->size),
         .usage = create_buffer_use_flags(self),
-        .sharingMode = VK_SHARING_MODE_CONCURRENT,                  // Buffers are always shared.
+        .sharingMode = resource_sharing_mode(self),
         .queueFamilyIndexCount = self->valid_vk_queue_type_count, // Buffers are always shared across all queues.
         .pQueueFamilyIndices = self->valid_vk_queue_families.data(),
     };
@@ -947,17 +969,13 @@ auto daxa_dvc_create_tlas_from_memory_block(daxa_Device self, daxa_MemoryBlockTl
 {
     auto buffer_info = daxa_BufferInfo{
         .size = info->tlas_info.size,
+        .memory_flags = DAXA_MEMORY_FLAG_NONE,
         .name = info->tlas_info.name,
     };
     daxa_BufferId buffer = {};
     daxa_Result result = create_buffer_helper(self, &buffer_info, &buffer, *info->memory_block, info->offset);
     _DAXA_RETURN_IF_ERROR(result, result);
 
-    auto buffer_tlas_info = daxa_BufferTlasInfo{
-        .tlas_info = info->tlas_info,
-        .buffer = buffer,
-        .offset = {},
-    };
     u64 const buffer_offset = 0u; // the offset is used for sub allocating the memory block, the tlas is the whole buffer
     return create_acceleration_structure_helper(
         self,
@@ -1026,6 +1044,11 @@ auto daxa_dvc_create_blas_from_buffer(daxa_Device self, daxa_BufferBlasInfo cons
 auto daxa_dvc_create_image_view(daxa_Device self, daxa_ImageViewInfo const * info, daxa_ImageViewId * out_id) -> daxa_Result
 {
     daxa_Result result = DAXA_RESULT_SUCCESS;
+
+    if (!daxa_dvc_is_image_valid(self, info->image))
+    {
+        _DAXA_RETURN_IF_ERROR(DAXA_RESULT_INVALID_IMAGE_ID, DAXA_RESULT_INVALID_IMAGE_ID);
+    }
 
     auto slot_opt = self->gpu_sro_table.image_slots.try_create_slot();
     if (!slot_opt.has_value())
@@ -1478,6 +1501,7 @@ auto daxa_dvc_latest_queue_submit_index(daxa_Device self, daxa_Queue queue, daxa
 
 auto daxa_dvc_wait_on_submit(daxa_Device self, daxa_WaitOnSubmitInfo const * info) -> daxa_Result
 {
+    DAXA_PROFILE_SCOPE(__FUNCTION__);
     if (!self->valid_queue(info->queue))
     {
         _DAXA_RETURN_IF_ERROR(DAXA_RESULT_ERROR_INVALID_QUEUE, DAXA_RESULT_ERROR_INVALID_QUEUE);
@@ -1668,9 +1692,19 @@ auto daxa_dvc_present_frame(daxa_Device self, daxa_PresentInfo const * info) -> 
         submit_semaphore_waits.push_back(binary_semaphore->vk_semaphore);
     }
 
+    // Tag every present with an increasing id so present timing can be observed with vkWaitForPresentKHR.
+    u64 const present_id = info->swapchain->present_id_counter + 1;
+    VkPresentIdKHR const present_id_info{
+        .sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR,
+        .pNext = nullptr,
+        .swapchainCount = 1,
+        .pPresentIds = &present_id,
+    };
+    bool const use_present_id = (self->properties.implicit_features & DAXA_IMPLICIT_FEATURE_FLAG_PRESENT_WAIT) != 0;
+
     VkPresentInfoKHR const present_info{
         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-        .pNext = nullptr,
+        .pNext = use_present_id ? &present_id_info : nullptr,
         .waitSemaphoreCount = static_cast<u32>(submit_semaphore_waits.size()),
         .pWaitSemaphores = submit_semaphore_waits.data(),
         .swapchainCount = static_cast<u32>(1),
@@ -1682,7 +1716,36 @@ auto daxa_dvc_present_frame(daxa_Device self, daxa_PresentInfo const * info) -> 
     daxa_ImplDevice::ImplQueue & impl_queue = self->get_queue(info->queue);
     std::unique_lock queue_lock{impl_queue.mtx};
 
-    return static_cast<daxa_Result>(vkQueuePresentKHR(impl_queue.vk_queue, &present_info));
+    auto result = static_cast<daxa_Result>(vkQueuePresentKHR(impl_queue.vk_queue, &present_info));
+    if (use_present_id)
+    {
+        // The driver was handed this id either way, so it must never be used again: a later wait would then be
+        // satisfied by this present. Only a present that reached the presentation engine can be waited for.
+        info->swapchain->present_id_counter = present_id;
+        if (result == DAXA_RESULT_SUCCESS || result == DAXA_RESULT_SUBOPTIMAL_KHR)
+        {
+            info->swapchain->valid_present_id = present_id;
+        }
+    }
+    return result;
+}
+
+auto daxa_dvc_get_calibrated_timestamps(daxa_Device self, u64 * out_device_timestamp, u64 * out_host_timestamp, u64 * out_max_deviation) -> daxa_Result
+{
+    if (self->vkGetCalibratedTimestampsKHR == nullptr)
+    {
+        return DAXA_RESULT_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::array<VkCalibratedTimestampInfoKHR, 2> const infos = {
+        VkCalibratedTimestampInfoKHR{.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .pNext = nullptr, .timeDomain = VK_TIME_DOMAIN_DEVICE_KHR},
+        VkCalibratedTimestampInfoKHR{.sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_KHR, .pNext = nullptr, .timeDomain = self->calibrated_host_time_domain},
+    };
+    std::array<u64, 2> timestamps = {};
+    auto result = static_cast<daxa_Result>(self->vkGetCalibratedTimestampsKHR(self->vk_device, 2, infos.data(), timestamps.data(), out_max_deviation));
+    _DAXA_RETURN_IF_ERROR(result, result)
+    *out_device_timestamp = timestamps[0];
+    *out_host_timestamp = timestamps[1];
+    return DAXA_RESULT_SUCCESS;
 }
 
 auto daxa_dvc_collect_garbage(daxa_Device self) -> daxa_Result
@@ -1851,6 +1914,7 @@ auto daxa_dvc_report_supported_present_modes(daxa_Device device, daxa_NativeWind
 
 auto daxa_dvc_report_supported_image_formats(daxa_Device device, daxa_NativeWindowInfo native_window, uint32_t * out_format_count, VkSurfaceFormatKHR * out_formats) -> daxa_Result
 {
+    DAXA_PROFILE_SCOPE(__FUNCTION__);
     if (out_format_count == nullptr)
     {
         _DAXA_RETURN_IF_ERROR(DAXA_RESULT_ERROR_INVALID_POINTER_PARAMETER, DAXA_RESULT_ERROR_INVALID_POINTER_PARAMETER);
@@ -1936,8 +2000,9 @@ auto daxa_dvc_choose_swapchain_surface_format(
     {
         for (auto const & supported_format : supported_formats)
         {
-            bool const format_matches = supported_format.format == preferred_formats[preferred_i].format;
-            bool const color_space_matches = supported_format.colorSpace == preferred_formats[preferred_i].colorSpace || preferred_formats[preferred_i].colorSpace == VK_COLOR_SPACE_MAX_ENUM_KHR;
+            auto const & preferred_format = preferred_formats[preferred_i];
+            bool const format_matches = supported_format.format == preferred_format.format;
+            bool const color_space_matches = supported_format.colorSpace == preferred_format.colorSpace || preferred_format.colorSpace == VK_COLOR_SPACE_MAX_ENUM_KHR;
             if (format_matches && color_space_matches)
             {
                 *out_format = supported_format;
@@ -1947,6 +2012,7 @@ auto daxa_dvc_choose_swapchain_surface_format(
     }
 
     _DAXA_RETURN_IF_ERROR(DAXA_RESULT_NO_SUITABLE_FORMAT_FOUND, DAXA_RESULT_NO_SUITABLE_FORMAT_FOUND);
+    return DAXA_RESULT_NO_SUITABLE_FORMAT_FOUND;
 }
 
 auto daxa_dvc_properties(daxa_Device device) -> daxa_DeviceProperties const *
@@ -1972,6 +2038,7 @@ auto daxa_dvc_dec_refcnt(daxa_Device self) -> u64
 
 auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & info, ImplPhysicalDevice const & physical_device, daxa_DeviceProperties const & properties, daxa_Device out_device) -> daxa_Result
 {
+    DAXA_PROFILE_SCOPE(__FUNCTION__);
     using namespace daxa;
     daxa_Result result = {};
 
@@ -1990,7 +2057,7 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
     _DAXA_RETURN_IF_ERROR(result, result)
 
     auto const max_device_supported_images_in_set = std::min(self->properties.limits.max_descriptor_set_sampled_images, self->properties.limits.max_descriptor_set_storage_images);
-    if (self->info.max_allowed_buffers > max_device_supported_images_in_set || self->info.max_allowed_buffers == 0)
+    if (self->info.max_allowed_images > max_device_supported_images_in_set || self->info.max_allowed_images == 0)
     {
         result = DAXA_RESULT_DEVICE_DOES_NOT_SUPPORT_IMAGE_COUNT;
     }
@@ -2098,7 +2165,10 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
         .ppEnabledExtensionNames = physical_device.extensions.extension_name_list,
         .pEnabledFeatures = nullptr,
     };
-    result = static_cast<daxa_Result>(vkCreateDevice(self->vk_physical_device, &device_ci, nullptr, &self->vk_device));
+    {
+        DAXA_PROFILE_SCOPE("vkCreateDevice");
+        result = static_cast<daxa_Result>(vkCreateDevice(self->vk_physical_device, &device_ci, nullptr, &self->vk_device));
+    }
     _DAXA_RETURN_IF_ERROR(result, result)
     defer
     {
@@ -2143,6 +2213,44 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
             self->vkSetDebugUtilsObjectNameEXT = r_cast<PFN_vkSetDebugUtilsObjectNameEXT>(vkGetDeviceProcAddr(self->vk_device, "vkSetDebugUtilsObjectNameEXT"));
             self->vkCmdBeginDebugUtilsLabelEXT = r_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(vkGetDeviceProcAddr(self->vk_device, "vkCmdBeginDebugUtilsLabelEXT"));
             self->vkCmdEndDebugUtilsLabelEXT = r_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(vkGetDeviceProcAddr(self->vk_device, "vkCmdEndDebugUtilsLabelEXT"));
+        }
+
+        if (properties.implicit_features & DAXA_IMPLICIT_FEATURE_FLAG_PRESENT_WAIT)
+        {
+            self->vkWaitForPresentKHR = r_cast<PFN_vkWaitForPresentKHR>(vkGetDeviceProcAddr(self->vk_device, "vkWaitForPresentKHR"));
+        }
+
+        if (properties.implicit_features & DAXA_IMPLICIT_FEATURE_FLAG_CALIBRATED_TIMESTAMPS)
+        {
+            // KHR and EXT versions share the same signature, prefer KHR when available.
+            bool const khr = physical_device.extensions.extensions_present[PhysicalDeviceExtensionsStruct::physical_device_calibrated_timestamps_khr];
+            auto const vkGetPhysicalDeviceCalibrateableTimeDomains = r_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR>(
+                vkGetInstanceProcAddr(self->instance->vk_instance, khr ? "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR" : "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+#if defined(_WIN32)
+            self->calibrated_host_time_domain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+#else
+            self->calibrated_host_time_domain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+#endif
+            u32 domain_count = 0;
+            std::vector<VkTimeDomainKHR> domains = {};
+            if (vkGetPhysicalDeviceCalibrateableTimeDomains != nullptr &&
+                vkGetPhysicalDeviceCalibrateableTimeDomains(self->vk_physical_device, &domain_count, nullptr) == VK_SUCCESS)
+            {
+                domains.resize(domain_count);
+                vkGetPhysicalDeviceCalibrateableTimeDomains(self->vk_physical_device, &domain_count, domains.data());
+                domains.resize(domain_count);
+            }
+            bool const has_device_domain = std::find(domains.begin(), domains.end(), VK_TIME_DOMAIN_DEVICE_KHR) != domains.end();
+            bool const has_host_domain = std::find(domains.begin(), domains.end(), self->calibrated_host_time_domain) != domains.end();
+            if (has_device_domain && has_host_domain)
+            {
+                self->vkGetCalibratedTimestampsKHR = r_cast<PFN_vkGetCalibratedTimestampsKHR>(
+                    vkGetDeviceProcAddr(self->vk_device, khr ? "vkGetCalibratedTimestampsKHR" : "vkGetCalibratedTimestampsEXT"));
+            }
+            if (self->vkGetCalibratedTimestampsKHR == nullptr)
+            {
+                self->properties.implicit_features = static_cast<daxa_ImplicitFeatureFlags>(self->properties.implicit_features & ~DAXA_IMPLICIT_FEATURE_FLAG_CALIBRATED_TIMESTAMPS);
+            }
         }
 
         if (properties.implicit_features & DAXA_IMPLICIT_FEATURE_FLAG_MESH_SHADER)
@@ -2277,10 +2385,6 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
     {
         if (result != DAXA_RESULT_SUCCESS)
         {
-            if (self->vma_allocator)
-            {
-                vmaDestroyAllocator(self->vma_allocator);
-            }
             if (self->vk_null_buffer)
             {
                 vmaDestroyBuffer(self->vma_allocator, self->vk_null_buffer, self->vk_null_buffer_vma_allocation);
@@ -2301,6 +2405,11 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
             {
                 vmaDestroyBuffer(self->vma_allocator, self->buffer_device_address_buffer, self->buffer_device_address_buffer_allocation);
             }
+            // Must come last, everything above is allocated from it.
+            if (self->vma_allocator)
+            {
+                vmaDestroyAllocator(self->vma_allocator);
+            }
         }
     };
 
@@ -2314,7 +2423,7 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
             .flags = {},
             .size = sizeof(u8) * 4,
             .usage = create_buffer_use_flags(self),
-            .sharingMode = VK_SHARING_MODE_CONCURRENT,
+            .sharingMode = resource_sharing_mode(self),
             .queueFamilyIndexCount = self->valid_vk_queue_type_count,
             .pQueueFamilyIndices = self->valid_vk_queue_families.data(),
         };
@@ -2516,7 +2625,7 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
             .flags = {},
             .size = self->info.max_allowed_buffers * sizeof(u64),
             .usage = usage_flags,
-            .sharingMode = VK_SHARING_MODE_CONCURRENT,                  // Buffers are always shared.
+            .sharingMode = resource_sharing_mode(self),
             .queueFamilyIndexCount = self->valid_vk_queue_type_count, // Buffers are always shared across all queues.
             .pQueueFamilyIndices = self->valid_vk_queue_families.data(),
         };
@@ -2599,7 +2708,7 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
         self->vk_device,
         self->buffer_device_address_buffer,
         self->vkSetDebugUtilsObjectNameEXT);
-    _DAXA_RETURN_IF_ERROR(result, DAXA_RESULT_FAILED_TO_SUBMIT_DEVICE_INIT_COMMANDS)
+    _DAXA_RETURN_IF_ERROR(result, result)
 
     result = static_cast<daxa_Result>(vkEndCommandBuffer(init_cmd_buffer));
     _DAXA_RETURN_IF_ERROR(result, DAXA_RESULT_FAILED_TO_SUBMIT_DEVICE_INIT_COMMANDS)
@@ -2617,8 +2726,11 @@ auto daxa_ImplDevice::create_2(daxa_Instance instance, daxa_DeviceInfo2 const & 
         .signalSemaphoreCount = {},
         .pSignalSemaphores = {},
     };
-    result = static_cast<daxa_Result>(vkQueueSubmit(self->get_queue(DAXA_QUEUE_MAIN).vk_queue, 1, &init_submit, {}));
-    _DAXA_RETURN_IF_ERROR(result, DAXA_RESULT_FAILED_TO_SUBMIT_DEVICE_INIT_COMMANDS)
+    {
+        DAXA_PROFILE_SCOPE("vkQueueSubmit");
+        result = static_cast<daxa_Result>(vkQueueSubmit(self->get_queue(DAXA_QUEUE_MAIN).vk_queue, 1, &init_submit, {}));
+        _DAXA_RETURN_IF_ERROR(result, DAXA_RESULT_FAILED_TO_SUBMIT_DEVICE_INIT_COMMANDS)
+    }
 
     // Wait for commands in from the init cmd list to complete.
     result = static_cast<daxa_Result>(vkDeviceWaitIdle(self->vk_device));
@@ -2683,7 +2795,10 @@ auto daxa_ImplDevice::new_swapchain_image(VkImage swapchain_image, VkFormat form
     daxa_Result result = DAXA_RESULT_SUCCESS;
 
     auto slot_opt = this->gpu_sro_table.image_slots.try_create_slot();
-    DAXA_DBG_ASSERT_TRUE_M(slot_opt.has_value(), "CRITICAL INTERNAL ERROR, EXCEEDED MAX IMAGES IN SWAPCHAIN CREATION");
+    if (!slot_opt.has_value())
+    {
+        _DAXA_RETURN_IF_ERROR(DAXA_RESULT_EXCEEDED_MAX_IMAGES, DAXA_RESULT_EXCEEDED_MAX_IMAGES);
+    }
     auto [id, ret, hot_data] = slot_opt.value();
     defer
     {
@@ -2922,7 +3037,7 @@ auto daxa_ImplDevice::hot_slot(daxa_BlasId blas) const -> ImplBlasSlot::HotData 
 void daxa_ImplDevice::zero_ref_callback(ImplHandle const * handle)
 {
     auto self = rc_cast<daxa_Device>(handle);
-    auto result = daxa_dvc_wait_idle(self);
+    [[maybe_unused]] auto result = daxa_dvc_wait_idle(self);
     DAXA_DBG_ASSERT_TRUE_M(result == DAXA_RESULT_SUCCESS, "failed to wait idle");
     result = daxa_dvc_collect_garbage(self);
     DAXA_DBG_ASSERT_TRUE_M(result == DAXA_RESULT_SUCCESS, "failed to wait idle");
@@ -2939,7 +3054,7 @@ void daxa_ImplDevice::zero_ref_callback(ImplHandle const * handle)
         queue.cleanup(self->vk_device);
     }
     vkDestroyDevice(self->vk_device, nullptr);
-    self->instance->dec_weak_refcnt(
+    self->instance->dec_child_refcnt(
         daxa_ImplInstance::zero_ref_callback,
         self->instance);
     delete self;
@@ -2953,7 +3068,7 @@ void zombiefy(daxa_Device self, T id, auto & slots, auto & zombies)
     {
         if (slot.opt_memory_block != nullptr)
         {
-            slot.opt_memory_block->dec_weak_refcnt(
+            slot.opt_memory_block->dec_child_refcnt(
                 daxa_ImplMemoryBlock::zero_ref_callback,
                 self->instance);
         }
@@ -2962,7 +3077,7 @@ void zombiefy(daxa_Device self, T id, auto & slots, auto & zombies)
     {
         if (slot.owns_buffer)
         {
-            auto result = daxa_dvc_destroy_buffer(self, slot.buffer_id);
+            [[maybe_unused]] auto result = daxa_dvc_destroy_buffer(self, slot.buffer_id);
             DAXA_DBG_ASSERT_TRUE_M(result == DAXA_RESULT_SUCCESS, "Tlas owned buffer could not be destroyed.");
         }
     }
