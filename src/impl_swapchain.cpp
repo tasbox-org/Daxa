@@ -172,9 +172,7 @@ auto daxa_swp_acquire_next_image(daxa_Swapchain self, daxa_ImageId * out_image) 
         nullptr,
         &self->current_image_index));
 
-    // VK_SUBOPTIMAL_KHR still acquires the image and signals the semaphore.
-    // The frame must be treated as acquired, otherwise the image leaks and the pending semaphore gets reused.
-    if (result == DAXA_RESULT_SUCCESS || result == DAXA_RESULT_SUBOPTIMAL_KHR)
+    if (result == DAXA_RESULT_SUCCESS)
     {
         // We only bump the cpu timeline, when the acquire succeeds.
         *out_image = static_cast<daxa_ImageId>(self->images[self->current_image_index]);
